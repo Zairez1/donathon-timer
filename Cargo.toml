@@ -1,0 +1,25 @@
+[package]
+name = "donathon-timer"
+version = "2.0.0"
+edition = "2021"
+description = "Таймер донатона для OBS: DonatePay + Donatello"
+
+[[bin]]
+name = "DonathonTimer"
+path = "src/main.rs"
+
+[dependencies]
+eframe = "0.29"
+tray-icon = "0.19"
+image = { version = "0.25", default-features = false, features = ["png"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tiny_http = "0.12"
+ureq = { version = "2.10", default-features = false, features = ["json", "native-tls"] }
+native-tls = "0.2"
+winreg = "0.52"
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+
+[profile.release]
+opt-level = 3
+strip = true

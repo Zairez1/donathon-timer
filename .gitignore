@@ -1,0 +1,10 @@
+# personal data: service keys, timer time, log — never commit
+config.json
+state.json
+donathon.log
+
+# build output
+/target/
+/dist/
+*.exe
+.cargo/hostlibs/

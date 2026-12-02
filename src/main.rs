@@ -1,0 +1,1088 @@
+//! Donathon Timer — таймер донатона для OBS (DonatePay + Donatello).
+//! Нативное окно настроек (egui) + значок в трее + маленький локальный сервер,
+//! с которого OBS берёт сам таймер через источник «Браузер».
+
+#![windows_subsystem = "windows"]
+
+mod core;
+mod net;
+mod update;
+mod win;
+
+use crate::core::{base_dir, now, Core, Overlay, Shared};
+use eframe::egui::{self, Align2, Color32, FontFamily, FontId, RichText, Stroke, Vec2};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+
+const TITLE: &str = "Donathon Timer";
+const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
+
+const ACCENT: Color32 = Color32::from_rgb(255, 77, 109);
+const MUTED: Color32 = Color32::from_rgb(147, 150, 163);
+const OK: Color32 = Color32::from_rgb(62, 207, 142);
+const ERR: Color32 = Color32::from_rgb(255, 107, 107);
+const WARN: Color32 = Color32::from_rgb(245, 185, 66);
+
+const FONTS: &[&str] = &[
+    "Rubik", "Montserrat", "Unbounded", "Exo 2", "Tektur", "Oswald", "Russo One", "Dela Gothic One",
+    "Rubik Mono One", "Press Start 2P", "JetBrains Mono", "Roboto Mono", "Comfortaa", "Play", "Lobster",
+    "Orbitron", "Bebas Neue", "Bungee",
+];
+const CURRENCIES: &[(&str, &str)] = &[("RUB", "₽"), ("UAH", "₴"), ("USD", "$"), ("EUR", "€")];
+
+fn port() -> u16 {
+    std::env::var("DONATHON_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(17890)
+}
+
+fn overlay_url(port: u16) -> String {
+    format!("http://127.0.0.1:{port}/overlay")
+}
+
+fn sym(cur: &str) -> &str {
+    CURRENCIES.iter().find(|(c, _)| *c == cur).map(|(_, s)| *s).unwrap_or(cur)
+}
+
+fn fmt_hms(secs: f64) -> String {
+    let s = secs.max(0.0).ceil() as u64;
+    format!("{:02}:{:02}:{:02}", s / 3600, s % 3600 / 60, s % 60)
+}
+
+fn fmt_add(secs: i64) -> String {
+    let sign = if secs < 0 { "−" } else { "+" };
+    let s = secs.unsigned_abs();
+    if s >= 3600 {
+        format!("{sign}{}:{:02}:{:02}", s / 3600, s % 3600 / 60, s % 60)
+    } else {
+        format!("{sign}{}:{:02}", s / 60, s % 60)
+    }
+}
+
+fn ago(ts: f64) -> String {
+    let s = (now() - ts).max(0.0) as u64;
+    match s {
+        0..=59 => format!("{s} сек назад"),
+        60..=3599 => format!("{} мин назад", s / 60),
+        _ => format!("{} ч назад", s / 3600),
+    }
+}
+
+fn hex_rgb(s: &str) -> [u8; 3] {
+    let h = s.trim_start_matches('#');
+    let p = |i: usize| h.get(i..i + 2).and_then(|x| u8::from_str_radix(x, 16).ok()).unwrap_or(255);
+    if h.len() >= 6 {
+        [p(0), p(2), p(4)]
+    } else {
+        [255, 255, 255]
+    }
+}
+
+fn color(s: &str) -> Color32 {
+    let [r, g, b] = hex_rgb(s);
+    Color32::from_rgb(r, g, b)
+}
+
+fn color_edit(ui: &mut egui::Ui, hex: &mut String) {
+    let mut c = hex_rgb(hex);
+    if egui::color_picker::color_edit_button_srgb(ui, &mut c).changed() {
+        *hex = format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]);
+    }
+}
+
+fn load_icon() -> (Vec<u8>, u32, u32) {
+    let img = image::load_from_memory(ICON_PNG).expect("icon").to_rgba8();
+    let (w, h) = img.dimensions();
+    (img.into_raw(), w, h)
+}
+
+fn show_main(ctx: &egui::Context) {
+    win::show(TITLE);
+    ctx.request_repaint();
+}
+
+// ------------------------------------------------------------------ готовые стили
+
+fn apply_preset(ov: &mut Overlay, name: &str) {
+    let s = |v: &str| v.to_string();
+    match name {
+        "Классика" => {
+            ov.font_family = s("Rubik");
+            ov.font_weight = 800.0;
+            ov.italic = false;
+            ov.letter_spacing = 2.0;
+            ov.color = s("#ffffff");
+            ov.gradient = false;
+            ov.accent = s("#ff4d6d");
+            ov.outline_width = 3.0;
+            ov.outline_color = s("#000000");
+            ov.shadow = true;
+            ov.shadow_color = s("#000000");
+            ov.shadow_blur = 10.0;
+            ov.shadow_y = 4.0;
+            ov.glow = false;
+            ov.bg = false;
+        }
+        "Неон" => {
+            ov.font_family = s("Tektur");
+            ov.font_weight = 700.0;
+            ov.italic = false;
+            ov.letter_spacing = 3.0;
+            ov.color = s("#ffffff");
+            ov.gradient = false;
+            ov.accent = s("#00e5ff");
+            ov.outline_width = 0.0;
+            ov.shadow = false;
+            ov.glow = true;
+            ov.glow_color = s("#00e5ff");
+            ov.glow_size = 24.0;
+            ov.bg = false;
+        }
+        "Розовый градиент" => {
+            ov.font_family = s("Unbounded");
+            ov.font_weight = 900.0;
+            ov.italic = false;
+            ov.letter_spacing = 0.0;
+            ov.color = s("#ffffff");
+            ov.gradient = true;
+            ov.color2 = s("#ff7aa2");
+            ov.accent = s("#ff4d6d");
+            ov.outline_width = 4.0;
+            ov.outline_color = s("#2a0012");
+            ov.shadow = true;
+            ov.shadow_color = s("#2a0012");
+            ov.shadow_blur = 0.0;
+            ov.shadow_y = 6.0;
+            ov.glow = false;
+            ov.bg = false;
+        }
+        "Ретро" => {
+            ov.font_family = s("Press Start 2P");
+            ov.font_weight = 400.0;
+            ov.italic = false;
+            ov.letter_spacing = 0.0;
+            ov.color = s("#ffe066");
+            ov.gradient = false;
+            ov.accent = s("#ff5e5e");
+            ov.outline_width = 4.0;
+            ov.outline_color = s("#000000");
+            ov.shadow = true;
+            ov.shadow_color = s("#000000");
+            ov.shadow_blur = 0.0;
+            ov.shadow_y = 7.0;
+            ov.glow = false;
+            ov.bg = false;
+        }
+        "Киберпанк" => {
+            ov.font_family = s("Orbitron");
+            ov.font_weight = 900.0;
+            ov.italic = true;
+            ov.letter_spacing = 4.0;
+            ov.color = s("#fcee0a");
+            ov.gradient = false;
+            ov.accent = s("#ff003c");
+            ov.outline_width = 2.0;
+            ov.outline_color = s("#000000");
+            ov.shadow = false;
+            ov.glow = true;
+            ov.glow_color = s("#ff003c");
+            ov.glow_size = 14.0;
+            ov.bg = false;
+        }
+        "Минимал" => {
+            ov.font_family = s("Montserrat");
+            ov.font_weight = 700.0;
+            ov.italic = false;
+            ov.letter_spacing = 1.0;
+            ov.color = s("#ffffff");
+            ov.gradient = false;
+            ov.accent = s("#7cc4ff");
+            ov.outline_width = 0.0;
+            ov.shadow = true;
+            ov.shadow_color = s("#000000");
+            ov.shadow_blur = 16.0;
+            ov.shadow_y = 2.0;
+            ov.glow = false;
+            ov.bg = true;
+            ov.bg_color = s("#000000");
+            ov.bg_opacity = 45.0;
+            ov.bg_radius = 20.0;
+        }
+        _ => {}
+    }
+}
+const PRESETS: &[&str] = &["Классика", "Неон", "Розовый градиент", "Ретро", "Киберпанк", "Минимал"];
+
+// ------------------------------------------------------------------ приложение
+
+#[derive(PartialEq, Clone, Copy)]
+enum Tab {
+    Timer,
+    Services,
+    Rules,
+    Look,
+    Donations,
+    Program,
+}
+
+struct App {
+    core: Shared,
+    port: u16,
+    tab: Tab,
+    tokens: [String; 2],
+    set_h: u32,
+    set_m: u32,
+    confirm_reset: bool,
+    confirm_quit: bool,
+    test_name: String,
+    test_amount: f64,
+    test_cur: String,
+    dirty_since: Option<Instant>,
+    toast: Option<(String, Instant)>,
+    app_error: String,
+    hide_frames: u8,
+    upd: update::UpdState,
+    next_check: Instant,
+    _tray: Option<TrayIcon>,
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>, core: Shared, port: u16, start_hidden: bool) -> Self {
+        setup_style(&cc.egui_ctx);
+        let tray = make_tray(cc.egui_ctx.clone(), core.clone(), port);
+        let ctx = cc.egui_ctx.clone();
+        net::set_show_hook(Box::new(move || show_main(&ctx)));
+        App {
+            core,
+            port,
+            tab: Tab::Timer,
+            tokens: Default::default(),
+            set_h: 1,
+            set_m: 0,
+            confirm_reset: false,
+            confirm_quit: false,
+            test_name: "Тестовый зритель".into(),
+            test_amount: 100.0,
+            test_cur: "RUB".into(),
+            dirty_since: None,
+            toast: None,
+            app_error: String::new(),
+            hide_frames: if start_hidden { 3 } else { 0 },
+            upd: update::new_state(),
+            next_check: Instant::now() + Duration::from_secs(5),
+            _tray: tray,
+        }
+    }
+
+    fn toast(&mut self, s: &str) {
+        self.toast = Some((s.to_string(), Instant::now()));
+    }
+}
+
+fn setup_style(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    let dir = std::path::Path::new(r"C:\Windows\Fonts");
+    if let Ok(b) = std::fs::read(dir.join("segoeui.ttf")) {
+        fonts.font_data.insert("segoe".into(), egui::FontData::from_owned(b));
+        fonts.families.get_mut(&FontFamily::Proportional).unwrap().insert(0, "segoe".into());
+    }
+    if let Ok(b) = std::fs::read(dir.join("segoeuib.ttf")) {
+        fonts.font_data.insert("segoeb".into(), egui::FontData::from_owned(b));
+        let mut fam = vec!["segoeb".to_string()];
+        fam.extend(fonts.families[&FontFamily::Proportional].iter().cloned());
+        fonts.families.insert(FontFamily::Name("bold".into()), fam);
+    } else {
+        let fam = fonts.families[&FontFamily::Proportional].clone();
+        fonts.families.insert(FontFamily::Name("bold".into()), fam);
+    }
+    ctx.set_fonts(fonts);
+
+    let mut v = egui::Visuals::dark();
+    v.panel_fill = Color32::from_rgb(22, 23, 29);
+    v.window_fill = Color32::from_rgb(31, 33, 41);
+    v.extreme_bg_color = Color32::from_rgb(20, 21, 26);
+    v.selection.bg_fill = ACCENT;
+    v.widgets.inactive.rounding = 6.0.into();
+    v.widgets.hovered.rounding = 6.0.into();
+    v.widgets.active.rounding = 6.0.into();
+    ctx.set_visuals(v);
+    ctx.style_mut(|s| {
+        s.spacing.item_spacing = Vec2::new(8.0, 7.0);
+        s.spacing.button_padding = Vec2::new(10.0, 5.0);
+        s.text_styles.insert(egui::TextStyle::Body, FontId::proportional(15.0));
+        s.text_styles.insert(egui::TextStyle::Button, FontId::proportional(15.0));
+        s.text_styles.insert(egui::TextStyle::Small, FontId::proportional(12.5));
+    });
+}
+
+fn make_tray(ctx: egui::Context, core: Shared, port: u16) -> Option<TrayIcon> {
+    let menu = Menu::new();
+    let open = MenuItem::new("Открыть настройки", true, None);
+    let copy = MenuItem::new("Скопировать ссылку для OBS", true, None);
+    let folder = MenuItem::new("Открыть папку программы", true, None);
+    let quit = MenuItem::new("Выключить таймер", true, None);
+    menu.append(&open).ok()?;
+    menu.append(&copy).ok()?;
+    menu.append(&folder).ok()?;
+    menu.append(&PredefinedMenuItem::separator()).ok()?;
+    menu.append(&quit).ok()?;
+    let (oid, cid, fid, qid) = (open.id().clone(), copy.id().clone(), folder.id().clone(), quit.id().clone());
+
+    let ctx1 = ctx.clone();
+    MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
+        if e.id == oid {
+            show_main(&ctx1);
+        } else if e.id == cid {
+            win::copy_to_clipboard(&overlay_url(port));
+        } else if e.id == fid {
+            win::open_folder(&base_dir());
+        } else if e.id == qid {
+            core.lock().unwrap().save_state();
+            std::process::exit(0);
+        }
+    }));
+    TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
+        if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
+            show_main(&ctx);
+        }
+    }));
+
+    let img = image::load_from_memory(ICON_PNG).ok()?.to_rgba8();
+    let small = image::imageops::resize(&img, 32, 32, image::imageops::FilterType::Lanczos3);
+    let icon = tray_icon::Icon::from_rgba(small.into_raw(), 32, 32).ok()?;
+    TrayIconBuilder::new()
+        .with_menu(Box::new(menu))
+        .with_tooltip("Donathon Timer — работает")
+        .with_icon(icon)
+        .with_menu_on_left_click(false)
+        .build()
+        .ok()
+}
+
+fn section(ui: &mut egui::Ui, title: &str) {
+    ui.add_space(10.0);
+    ui.label(RichText::new(title).size(13.0).color(MUTED).strong());
+    ui.add_space(2.0);
+}
+
+fn hint(ui: &mut egui::Ui, text: &str) {
+    ui.label(RichText::new(text).size(12.5).color(MUTED));
+}
+
+fn big_button(ui: &mut egui::Ui, text: &str, fill: Option<Color32>) -> egui::Response {
+    let mut b = egui::Button::new(RichText::new(text).size(17.0).strong().color(Color32::WHITE));
+    if let Some(f) = fill {
+        b = b.fill(f);
+    }
+    ui.add_sized([ui.available_width(), 38.0], b)
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        ctx.request_repaint_after(Duration::from_millis(250));
+
+        // крестик = спрятать в трей, таймер продолжает работать
+        if ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            win::hide(TITLE);
+        }
+
+        let core = self.core.clone();
+        let mut c = core.lock().unwrap();
+        // eframe сам показывает окно после первого кадра — при запуске в трей прячем обратно
+        if self.hide_frames > 0 {
+            self.hide_frames -= 1;
+            win::hide(TITLE);
+            ctx.request_repaint();
+        }
+        // winit перезаписывает стиль окна при показе — держим «панель задач» как в настройках
+        win::set_taskbar_pref(c.cfg.app.show_in_taskbar);
+        win::set_taskbar(TITLE, c.cfg.app.show_in_taskbar);
+        // без панели задач «свернуть» тоже прячет в трей
+        if !c.cfg.app.show_in_taskbar && ctx.input(|i| i.viewport().minimized == Some(true)) {
+            win::hide(TITLE);
+        }
+        let before = c.cfg.clone();
+
+        // проверка обновлений: через 5 с после запуска и потом раз в 6 часов
+        if c.cfg.app.auto_update && Instant::now() >= self.next_check {
+            self.next_check = Instant::now() + Duration::from_secs(6 * 3600);
+            update::check(&self.upd, true, ctx.clone());
+        }
+        let upd = self.upd.lock().unwrap().clone();
+
+        egui::TopBottomPanel::top("header").show(ctx, |ui| {
+            match &upd {
+                update::Status::Available { version, .. } => {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("Вышла новая версия {version}")).color(OK).strong());
+                        if ui.button("Обновить сейчас").clicked() {
+                            update::install(&self.upd, self.core.clone(), ctx.clone());
+                        }
+                        if ui.small_button("подробнее").clicked() {
+                            self.tab = Tab::Program;
+                        }
+                    });
+                }
+                update::Status::Downloading { done, total, .. } => {
+                    ui.add_space(6.0);
+                    let frac = if *total > 0 { *done as f32 / *total as f32 } else { 0.0 };
+                    ui.add(egui::ProgressBar::new(frac).text(format!("Скачиваю обновление… {:.1} МБ", *done as f64 / 1048576.0)));
+                }
+                _ => {}
+            }
+            ui.add_space(8.0);
+            let rem = c.remaining();
+            ui.vertical_centered(|ui| {
+                let col = if c.st.running { Color32::WHITE } else { WARN };
+                ui.label(RichText::new(fmt_hms(rem)).size(58.0).family(FontFamily::Name("bold".into())).color(col));
+                let status = if !c.st.running {
+                    "на паузе"
+                } else if rem <= 0.0 {
+                    "время вышло"
+                } else {
+                    "идёт"
+                };
+                ui.label(RichText::new(status).color(MUTED));
+            });
+            ui.add_space(6.0);
+            let label = if c.st.running { "⏸  Пауза" } else { "▶  Старт" };
+            if big_button(ui, label, Some(ACCENT)).clicked() {
+                if c.st.running {
+                    c.pause()
+                } else {
+                    c.start()
+                }
+            }
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                for (t, name) in [
+                    (Tab::Timer, "Таймер"),
+                    (Tab::Services, "Сервисы"),
+                    (Tab::Rules, "Правила"),
+                    (Tab::Look, "Вид в OBS"),
+                    (Tab::Donations, "Донаты"),
+                    (Tab::Program, "Программа"),
+                ] {
+                    ui.selectable_value(&mut self.tab, t, name);
+                }
+            });
+            ui.add_space(4.0);
+        });
+
+        if let Some((msg, at)) = &self.toast {
+            if at.elapsed() < Duration::from_millis(1800) {
+                let msg = msg.clone();
+                egui::TopBottomPanel::bottom("toast").show(ctx, |ui| {
+                    ui.vertical_centered(|ui| ui.label(RichText::new(msg).color(OK).strong()));
+                });
+            } else {
+                self.toast = None;
+            }
+        }
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| match self.tab {
+                Tab::Timer => self.ui_timer(ui, &mut c),
+                Tab::Services => self.ui_services(ui, &mut c),
+                Tab::Rules => self.ui_rules(ui, &mut c),
+                Tab::Look => self.ui_look(ui, &mut c),
+                Tab::Donations => self.ui_donations(ui, &mut c),
+                Tab::Program => self.ui_program(ui, &mut c),
+            });
+        });
+
+        // настройки сохраняются сами через полсекунды после изменения — OBS подхватит
+        if c.cfg != before {
+            self.dirty_since = Some(Instant::now());
+        }
+        if let Some(t) = self.dirty_since {
+            if t.elapsed() > Duration::from_millis(400) {
+                c.save_config();
+                self.dirty_since = None;
+            }
+        }
+    }
+}
+
+impl App {
+    fn ui_timer(&mut self, ui: &mut egui::Ui, c: &mut Core) {
+        section(ui, "ДОБАВИТЬ / УБРАТЬ ВРЕМЯ");
+        ui.horizontal_wrapped(|ui| {
+            for (l, s) in [("+1 мин", 60.0), ("+5 мин", 300.0), ("+10 мин", 600.0), ("+1 ч", 3600.0)] {
+                if ui.button(l).clicked() {
+                    c.add_time(s, None);
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            for (l, s) in [("−1 мин", -60.0), ("−5 мин", -300.0), ("−1 ч", -3600.0)] {
+                if ui.button(l).clicked() {
+                    c.add_time(s, None);
+                }
+            }
+        });
+
+        section(ui, "УСТАНОВИТЬ ВРЕМЯ");
+        ui.horizontal(|ui| {
+            ui.add(egui::DragValue::new(&mut self.set_h).range(0..=999));
+            ui.label("ч");
+            ui.add(egui::DragValue::new(&mut self.set_m).range(0..=59));
+            ui.label("мин");
+            if ui.button("Установить").clicked() {
+                c.set_remaining((self.set_h * 3600 + self.set_m * 60) as f64);
+                c.save_state();
+                self.toast("Время установлено");
+            }
+        });
+        ui.horizontal(|ui| {
+            if !self.confirm_reset {
+                if ui.button("Сброс…").clicked() {
+                    self.confirm_reset = true;
+                }
+            } else {
+                ui.label(RichText::new(format!(
+                    "Остановить таймер, поставить {} и очистить список донатов?",
+                    fmt_hms((self.set_h * 3600 + self.set_m * 60) as f64)
+                ))
+                .color(WARN));
+                if ui.button("Да").clicked() {
+                    c.reset((self.set_h * 3600 + self.set_m * 60) as f64);
+                    self.confirm_reset = false;
+                }
+                if ui.button("Нет").clicked() {
+                    self.confirm_reset = false;
+                }
+            }
+        });
+        if c.st.total_added > 0.0 {
+            hint(ui, &format!("Всего добавлено донатами и кнопками: {}", fmt_hms(c.st.total_added)));
+        }
+
+        section(ui, "ПРОВЕРКА");
+        ui.horizontal_wrapped(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut self.test_name).desired_width(150.0));
+            ui.add(egui::DragValue::new(&mut self.test_amount).range(0.0..=1_000_000.0).speed(10.0));
+            egui::ComboBox::from_id_salt("test_cur").selected_text(self.test_cur.clone()).width(70.0).show_ui(ui, |ui| {
+                for (cur, _) in CURRENCIES {
+                    ui.selectable_value(&mut self.test_cur, cur.to_string(), *cur);
+                }
+            });
+            if ui.button("Тестовый донат").clicked() {
+                let (n, a, cur) = (self.test_name.clone(), self.test_amount, self.test_cur.clone());
+                c.handle_donation("Тест", &n, a, &cur, "");
+                self.toast("Тестовый донат добавлен");
+            }
+        });
+        hint(ui, "Добавит время по правилам и покажет анимацию в OBS.");
+    }
+
+    fn ui_services(&mut self, ui: &mut egui::Ui, c: &mut Core) {
+        let infos = [
+            ("DonatePay", "API-ключ DonatePay", "Ключ: donatepay.ru → Настройки → API. Валюта — ₽. Проверка раз в 20 сек (лимит DonatePay)."),
+            ("Donatello", "API-токен Donatello", "Токен: donatello.to → Панель → Інтеграції / API. Обычно ₴. Проверка раз в 10 сек."),
+        ];
+        for (i, (name, placeholder, help)) in infos.iter().enumerate() {
+            ui.add_space(6.0);
+            egui::Frame::group(ui.style()).rounding(8.0).inner_margin(10.0).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let st = c.status[i].clone();
+                let svc = if i == 0 { &mut c.cfg.donatepay } else { &mut c.cfg.donatello };
+                let mut poke = false;
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(*name).size(17.0).strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.checkbox(&mut svc.enabled, "включён").changed() {
+                            poke = true;
+                        }
+                    });
+                });
+                let has = !svc.token.trim().is_empty();
+                let hint_text = if has {
+                    let t = svc.token.trim();
+                    let tail: String = t.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
+                    format!("ключ сохранён (…{tail}) — вставь новый, чтобы заменить")
+                } else {
+                    placeholder.to_string()
+                };
+                ui.horizontal(|ui| {
+                    let r = ui.add(
+                        egui::TextEdit::singleline(&mut self.tokens[i])
+                            .password(true)
+                            .hint_text(hint_text)
+                            .desired_width(ui.available_width() - 110.0),
+                    );
+                    let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if (ui.button("Сохранить").clicked() || enter) && !self.tokens[i].trim().is_empty() {
+                        svc.token = self.tokens[i].trim().to_string();
+                        svc.enabled = true;
+                        self.tokens[i].clear();
+                        poke = true;
+                    }
+                });
+                if has && ui.small_button("Удалить ключ").clicked() {
+                    svc.token.clear();
+                    svc.enabled = false;
+                    poke = true;
+                }
+                let (enabled, has) = (svc.enabled, !svc.token.trim().is_empty());
+                let (col, text) = if !enabled {
+                    (MUTED, "выключен".to_string())
+                } else if !has {
+                    (WARN, "нужен ключ".to_string())
+                } else if poke {
+                    (MUTED, "подключаюсь…".to_string())
+                } else {
+                    match st.ok {
+                        Some(true) => (
+                            OK,
+                            format!(
+                                "подключён · проверено {}{}",
+                                ago(st.last),
+                                if st.count > 0 { format!(" · новых донатов: {}", st.count) } else { String::new() }
+                            ),
+                        ),
+                        Some(false) => (ERR, format!("ошибка: {}", st.error)),
+                        None => (MUTED, "подключаюсь…".to_string()),
+                    }
+                };
+                ui.label(RichText::new(format!("● {text}")).color(col));
+                hint(ui, help);
+                if poke {
+                    c.status[i] = Default::default();
+                    c.poke[i] = true;
+                    c.save_config();
+                    self.toast("Сохранено");
+                }
+            });
+        }
+        ui.add_space(6.0);
+        hint(ui, "Донаты, сделанные до подключения ключа, не считаются — время добавляют только новые.");
+    }
+
+    fn ui_rules(&mut self, ui: &mut egui::Ui, c: &mut Core) {
+        section(ui, "СКОЛЬКО ВРЕМЕНИ ЗА ДОНАТ");
+        egui::Grid::new("rates").num_columns(5).spacing([8.0, 8.0]).show(ui, |ui| {
+            for (cur, s) in CURRENCIES {
+                let r = c.cfg.rates.entry(cur.to_string()).or_default();
+                ui.label("За каждые");
+                ui.add(egui::DragValue::new(&mut r.amount).range(0.01..=1_000_000.0).speed(1.0).suffix(format!(" {s}")));
+                ui.label("→");
+                ui.add(egui::DragValue::new(&mut r.seconds).range(0.0..=86_400.0).speed(1.0).suffix(" сек"));
+                ui.label(RichText::new(format!("= {}/мин", (r.amount * 60.0 / r.seconds.max(0.001) * 100.0).round() / 100.0)).color(MUTED).size(12.5));
+                ui.end_row();
+            }
+        });
+        if let Some(s) = c.seconds_for(250.0, "RUB") {
+            hint(ui, &format!("Пример: донат 250 ₽ добавит {}. Время считается пропорционально.", fmt_add(s.round() as i64)));
+        }
+
+        section(ui, "МНОЖИТЕЛЬ («СЧАСТЛИВЫЙ ЧАС»)");
+        ui.horizontal(|ui| {
+            for m in [1.0, 1.5, 2.0, 3.0] {
+                ui.selectable_value(&mut c.cfg.multiplier, m, format!("x{m}"));
+            }
+        });
+
+        section(ui, "ПОТОЛОК ТАЙМЕРА");
+        ui.horizontal(|ui| {
+            ui.add(egui::DragValue::new(&mut c.cfg.max_hours).range(0.0..=10_000.0).speed(0.5).suffix(" ч"));
+            hint(ui, "0 = без ограничения");
+        });
+    }
+
+    fn ui_look(&mut self, ui: &mut egui::Ui, c: &mut Core) {
+        section(ui, "ССЫЛКА ДЛЯ OBS");
+        let url = overlay_url(self.port);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(&url).monospace());
+            if ui.button("Копировать").clicked() {
+                ui.output_mut(|o| o.copied_text = url.clone());
+                self.toast("Ссылка скопирована");
+            }
+        });
+        hint(ui, "OBS → Источники → «+» → Браузер → вставь ссылку. Ширина 1000, высота 400. Изменения ниже появляются в OBS сразу.");
+
+        section(ui, "ПРЕДПРОСМОТР (ПРИМЕРНО)");
+        preview(ui, &c.cfg.overlay, &fmt_hms(c.remaining()));
+        hint(ui, "Точный шрифт виден только в OBS — здесь цвета, обводка, тень и подложка.");
+
+        let ov = &mut c.cfg.overlay;
+        section(ui, "ГОТОВЫЕ СТИЛИ");
+        ui.horizontal_wrapped(|ui| {
+            for p in PRESETS {
+                if ui.button(*p).clicked() {
+                    apply_preset(ov, p);
+                }
+            }
+        });
+
+        section(ui, "ШРИФТ");
+        egui::Grid::new("font").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
+            ui.label("Шрифт");
+            ui.horizontal(|ui| {
+                let custom = !FONTS.contains(&ov.font_family.as_str());
+                let shown = if custom { "Свой шрифт…".to_string() } else { ov.font_family.clone() };
+                egui::ComboBox::from_id_salt("font").selected_text(shown).width(170.0).show_ui(ui, |ui| {
+                    for f in FONTS {
+                        if ui.selectable_label(ov.font_family == *f, *f).clicked() {
+                            ov.font_family = f.to_string();
+                        }
+                    }
+                    ui.separator();
+                    if ui.selectable_label(custom, "Свой шрифт из Windows…").clicked() && !custom {
+                        ov.font_family = "Impact".into();
+                    }
+                });
+                if custom {
+                    ui.add(egui::TextEdit::singleline(&mut ov.font_family).desired_width(130.0).hint_text("напр. Impact"));
+                }
+            });
+            ui.end_row();
+
+            ui.label("Толщина");
+            egui::ComboBox::from_id_salt("weight").selected_text(format!("{}", ov.font_weight)).show_ui(ui, |ui| {
+                for (w, n) in [(400.0, "Обычный"), (500.0, "Средний"), (700.0, "Жирный"), (800.0, "Очень жирный"), (900.0, "Максимальный")] {
+                    ui.selectable_value(&mut ov.font_weight, w, format!("{n} ({w})"));
+                }
+            });
+            ui.end_row();
+
+            ui.label("Размер");
+            ui.add(egui::Slider::new(&mut ov.font_size, 30.0..=300.0).suffix(" px").integer());
+            ui.end_row();
+
+            ui.label("Между цифрами");
+            ui.add(egui::Slider::new(&mut ov.letter_spacing, -10.0..=30.0).suffix(" px").integer());
+            ui.end_row();
+
+            ui.label("Формат");
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut ov.format, "hms".to_string(), "01:05:00");
+                ui.selectable_value(&mut ov.format, "auto".to_string(), "05:00 (без часов)");
+            });
+            ui.end_row();
+
+            ui.label("");
+            ui.checkbox(&mut ov.italic, "курсив");
+            ui.end_row();
+        });
+
+        section(ui, "ЦВЕТ");
+        egui::Grid::new("color").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
+            ui.label("Текст");
+            color_edit(ui, &mut ov.color);
+            ui.end_row();
+            ui.checkbox(&mut ov.gradient, "градиент до");
+            color_edit(ui, &mut ov.color2);
+            ui.end_row();
+            ui.label("Акцент (+время, донаты)");
+            color_edit(ui, &mut ov.accent);
+            ui.end_row();
+        });
+
+        section(ui, "ОБВОДКА");
+        egui::Grid::new("outline").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
+            ui.label("Толщина (0 = нет)");
+            ui.add(egui::Slider::new(&mut ov.outline_width, 0.0..=15.0).suffix(" px").integer());
+            ui.end_row();
+            ui.label("Цвет");
+            color_edit(ui, &mut ov.outline_color);
+            ui.end_row();
+        });
+
+        section(ui, "ТЕНЬ");
+        egui::Grid::new("shadow").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
+            ui.checkbox(&mut ov.shadow, "тень");
+            color_edit(ui, &mut ov.shadow_color);
+            ui.end_row();
+            ui.label("Размытие");
+            ui.add(egui::Slider::new(&mut ov.shadow_blur, 0.0..=40.0).integer());
+            ui.end_row();
+            ui.label("Сдвиг вниз");
+            ui.add(egui::Slider::new(&mut ov.shadow_y, -20.0..=30.0).integer());
+            ui.end_row();
+        });
+
+        section(ui, "СВЕЧЕНИЕ");
+        egui::Grid::new("glow").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
+            ui.checkbox(&mut ov.glow, "неоновое свечение");
+            color_edit(ui, &mut ov.glow_color);
+            ui.end_row();
+            ui.label("Сила");
+            ui.add(egui::Slider::new(&mut ov.glow_size, 2.0..=60.0).integer());
+            ui.end_row();
+        });
+
+        section(ui, "ПОДЛОЖКА");
+        egui::Grid::new("bg").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
+            ui.checkbox(&mut ov.bg, "плашка под таймером");
+            color_edit(ui, &mut ov.bg_color);
+            ui.end_row();
+            ui.label("Непрозрачность");
+            ui.add(egui::Slider::new(&mut ov.bg_opacity, 0.0..=100.0).suffix(" %").integer());
+            ui.end_row();
+            ui.label("Скругление");
+            ui.add(egui::Slider::new(&mut ov.bg_radius, 0.0..=80.0).integer());
+            ui.end_row();
+        });
+
+        section(ui, "ТЕКСТЫ");
+        egui::Grid::new("texts").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
+            ui.label("Заголовок над таймером");
+            ui.add(egui::TextEdit::singleline(&mut ov.title).hint_text("например: ДОНАТОН"));
+            ui.end_row();
+            ui.label("Когда время вышло");
+            ui.text_edit_singleline(&mut ov.end_text);
+            ui.end_row();
+        });
+        ui.checkbox(&mut ov.show_popups, "показывать донаты под таймером");
+        ui.add_space(10.0);
+    }
+
+    fn ui_donations(&mut self, ui: &mut egui::Ui, c: &mut Core) {
+        section(ui, "ПОСЛЕДНИЕ ДОНАТЫ");
+        if c.st.log.is_empty() {
+            hint(ui, "Пока пусто.");
+            return;
+        }
+        for e in &c.st.log {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(fmt_add(e.seconds)).color(ACCENT).strong());
+                ui.label(RichText::new(&e.name).strong());
+                ui.label(format!("· {} {}", (e.amount * 100.0).round() / 100.0, sym(&e.currency)));
+                ui.label(RichText::new(format!("{} · {}", e.source, ago(e.ts))).color(MUTED).size(12.5));
+            });
+            if !e.message.is_empty() {
+                hint(ui, &e.message);
+            }
+            ui.separator();
+        }
+        if ui.button("Очистить список").clicked() {
+            c.st.log.clear();
+            c.save_state();
+        }
+    }
+
+    fn ui_program(&mut self, ui: &mut egui::Ui, c: &mut Core) {
+        section(ui, "ОКНО");
+        if ui.checkbox(&mut c.cfg.app.show_in_taskbar, "показывать на панели задач").changed() {
+            win::set_taskbar(TITLE, c.cfg.app.show_in_taskbar);
+        }
+        hint(ui, "Если выключить — окна нет на панели задач внизу, программа живёт только в трее у часов. Свернуть или закрыть окно = спрятать в трей.");
+        ui.add_space(6.0);
+        if ui.checkbox(&mut c.cfg.app.autostart, "запускать вместе с Windows").changed() {
+            match win::set_autostart(c.cfg.app.autostart) {
+                Ok(_) => self.app_error.clear(),
+                Err(e) => {
+                    self.app_error = format!("Не удалось изменить автозапуск: {e}");
+                    c.cfg.app.autostart = win::autostart_enabled();
+                }
+            }
+        }
+        hint(ui, "Таймер сам стартует при включении ПК и сразу прячется в трей — донаты считаются, даже если забыл его открыть.");
+        if !self.app_error.is_empty() {
+            ui.label(RichText::new(&self.app_error).color(ERR));
+        }
+
+        section(ui, "ОБНОВЛЕНИЯ");
+        ui.label(format!("Версия программы: {}", update::VERSION));
+        ui.checkbox(&mut c.cfg.app.auto_update, "проверять обновления автоматически");
+        hint(ui, "Новые версии берутся с GitHub. Обновление ставится по кнопке за пару секунд — время таймера и настройки сохраняются.");
+        ui.add_space(4.0);
+        let st = self.upd.lock().unwrap().clone();
+        ui.horizontal_wrapped(|ui| {
+            let busy = matches!(st, update::Status::Checking | update::Status::Downloading { .. });
+            if ui.add_enabled(!busy, egui::Button::new("Проверить обновления")).clicked() {
+                update::check(&self.upd, false, ui.ctx().clone());
+            }
+            if let update::Status::Available { version, .. } = &st {
+                if ui.button(RichText::new(format!("⬇  Обновить до {version}")).color(OK).strong()).clicked() {
+                    update::install(&self.upd, self.core.clone(), ui.ctx().clone());
+                }
+            }
+            if ui.link("страница релизов").clicked() {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(update::releases_page()));
+            }
+        });
+        match &st {
+            update::Status::Checking => {
+                ui.label(RichText::new("Проверяю…").color(MUTED));
+            }
+            update::Status::UpToDate => {
+                ui.label(RichText::new("У тебя последняя версия ✔").color(OK));
+            }
+            update::Status::Available { notes, .. } if !notes.trim().is_empty() => {
+                ui.label(RichText::new("Что нового:").color(MUTED));
+                hint(ui, notes);
+            }
+            update::Status::Downloading { done, total, .. } => {
+                let frac = if *total > 0 { *done as f32 / *total as f32 } else { 0.0 };
+                ui.add(egui::ProgressBar::new(frac).show_percentage());
+            }
+            update::Status::Failed(e) => {
+                ui.label(RichText::new(format!("Не получилось: {e}")).color(ERR));
+            }
+            _ => {}
+        }
+
+        section(ui, "ПРОГРАММА");
+        hint(ui, "Крестик не выключает таймер — он работает в трее. Открыть окно снова: клик по значку в трее или ещё раз запустить DonathonTimer.exe.");
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if ui.button("Открыть папку программы").clicked() {
+                win::open_folder(&base_dir());
+            }
+        });
+        ui.add_space(6.0);
+        if !self.confirm_quit {
+            if ui.button(RichText::new("⏻  Выключить таймер полностью").color(ERR)).clicked() {
+                self.confirm_quit = true;
+            }
+        } else {
+            ui.label(RichText::new("Выключить? Донаты перестанут засчитываться, таймер в OBS остановится. Оставшееся время сохранится.").color(WARN));
+            ui.horizontal(|ui| {
+                if ui.button("Да, выключить").clicked() {
+                    c.save_state();
+                    c.save_config();
+                    std::process::exit(0);
+                }
+                if ui.button("Отмена").clicked() {
+                    self.confirm_quit = false;
+                }
+            });
+        }
+    }
+}
+
+/// Примерный вид таймера: цвет, обводка, тень, свечение, подложка.
+fn preview(ui: &mut egui::Ui, ov: &Overlay, text: &str) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 120.0), egui::Sense::hover());
+    let p = ui.painter_at(rect);
+    // клетчатый фон «прозрачности»
+    let cell = 12.0;
+    let (cols, rows) = ((rect.width() / cell).ceil() as i32, (rect.height() / cell).ceil() as i32);
+    p.rect_filled(rect, 8.0, Color32::from_rgb(28, 29, 36));
+    for y in 0..rows {
+        for x in 0..cols {
+            if (x + y) % 2 == 0 {
+                let r = egui::Rect::from_min_size(rect.min + Vec2::new(x as f32 * cell, y as f32 * cell), Vec2::splat(cell));
+                p.rect_filled(r.intersect(rect), 0.0, Color32::from_rgb(40, 42, 51));
+            }
+        }
+    }
+    let size = (ov.font_size as f32 * 0.5).clamp(24.0, 64.0);
+    let font = FontId::new(size, FontFamily::Name("bold".into()));
+    let center = rect.center();
+    let galley = p.layout_no_wrap(text.to_string(), font.clone(), Color32::WHITE);
+    let w = galley.size().x;
+    if ov.bg {
+        let a = (ov.bg_opacity.clamp(0.0, 100.0) / 100.0 * 255.0) as u8;
+        let [r, g, b] = hex_rgb(&ov.bg_color);
+        let plate = egui::Rect::from_center_size(center, Vec2::new(w + size * 0.8, size * 1.35));
+        p.rect_filled(plate, (ov.bg_radius as f32 * 0.5).min(plate.height() / 2.0), Color32::from_rgba_unmultiplied(r, g, b, a));
+    }
+    let draw = |offset: Vec2, col: Color32| {
+        p.text(center + offset, Align2::CENTER_CENTER, text, font.clone(), col);
+    };
+    if ov.glow {
+        let [r, g, b] = hex_rgb(&ov.glow_color);
+        let gs = (ov.glow_size as f32 * 0.25).max(2.0);
+        for k in 0..16 {
+            let a = k as f32 / 16.0 * std::f32::consts::TAU;
+            draw(Vec2::new(a.cos(), a.sin()) * gs, Color32::from_rgba_unmultiplied(r, g, b, 40));
+        }
+    }
+    if ov.shadow {
+        let [r, g, b] = hex_rgb(&ov.shadow_color);
+        let blur = (ov.shadow_blur as f32 * 0.15).max(0.5);
+        for k in 0..8 {
+            let a = k as f32 / 8.0 * std::f32::consts::TAU;
+            draw(Vec2::new(a.cos() * blur, ov.shadow_y as f32 * 0.5 + a.sin() * blur), Color32::from_rgba_unmultiplied(r, g, b, 90));
+        }
+    }
+    if ov.outline_width > 0.0 {
+        let ow = (ov.outline_width as f32 * 0.5).max(1.0);
+        let oc = color(&ov.outline_color);
+        for k in 0..16 {
+            let a = k as f32 / 16.0 * std::f32::consts::TAU;
+            draw(Vec2::new(a.cos(), a.sin()) * ow, oc);
+        }
+    }
+    draw(Vec2::ZERO, color(&ov.color));
+    if ov.gradient {
+        // нижняя половина вторым цветом — намёк на градиент
+        let clip = egui::Rect::from_min_max(egui::pos2(rect.min.x, center.y), rect.max);
+        ui.painter_at(clip).text(center, Align2::CENTER_CENTER, text, font.clone(), color(&ov.color2).gamma_multiply(0.85));
+    }
+    if !ov.title.is_empty() {
+        p.text(center - Vec2::new(0.0, size * 0.85), Align2::CENTER_CENTER, &ov.title, FontId::new(size * 0.3, FontFamily::Name("bold".into())), color(&ov.color));
+    }
+    p.rect_stroke(rect, 8.0, Stroke::new(1.0_f32, Color32::from_rgb(45, 48, 59)));
+}
+
+fn main() -> eframe::Result<()> {
+    let port = port();
+    let args: Vec<String> = std::env::args().collect();
+    let has = |a: &str| args.iter().any(|x| x == a);
+    // для установщика: аккуратно выключить запущенную копию (с сохранением времени)
+    if has("--quit") {
+        let _ = ureq::post(&format!("http://127.0.0.1:{port}/api/quit"))
+            .set("X-Donathon", "1")
+            .timeout(Duration::from_secs(3))
+            .call();
+        return Ok(());
+    }
+    let start_hidden = has("--tray");
+    update::cleanup();
+    let core: Shared = Arc::new(Mutex::new(Core::load()));
+
+    // после обновления старая копия ещё секунду держит порт — подождём
+    let mut bound = net::start_server(core.clone(), port);
+    if has("--after-update") {
+        for _ in 0..40 {
+            if bound.is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+            bound = net::start_server(core.clone(), port);
+        }
+    }
+    if bound.is_err() {
+        // уже запущен — просим ту копию показать окно и выходим
+        let ok = ureq::post(&format!("http://127.0.0.1:{port}/api/show")).timeout(Duration::from_secs(2)).call().is_ok();
+        if !ok {
+            win::message(&format!(
+                "Порт {port} занят. Скорее всего, открыта старая версия таймера (окно консоли start.bat) — закрой её и запусти снова."
+            ));
+        }
+        return Ok(());
+    }
+    net::start_pollers(core.clone());
+    core::log("Donathon Timer запущен");
+
+    let (show_tb, icon) = {
+        let mut c = core.lock().unwrap();
+        c.cfg.app.autostart = win::autostart_enabled();
+        (c.cfg.app.show_in_taskbar, load_icon())
+    };
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title(TITLE)
+            .with_inner_size([560.0, 860.0])
+            .with_min_inner_size([420.0, 480.0])
+            .with_icon(Arc::new(egui::IconData { rgba: icon.0, width: icon.1, height: icon.2 }))
+            .with_visible(!start_hidden),
+        ..Default::default()
+    };
+    eframe::run_native(
+        TITLE,
+        options,
+        Box::new(move |cc| {
+            win::set_taskbar_pref(show_tb);
+            win::set_taskbar(TITLE, show_tb);
+            Ok(Box::new(App::new(cc, core, port, start_hidden)))
+        }),
+    )
+}

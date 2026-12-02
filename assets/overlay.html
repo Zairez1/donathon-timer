@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Donathon Overlay</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link id="gf" rel="stylesheet" href="">
+<script src="/fonts.js"></script>
+<style>
+  :root {
+    --font: "Rubik", "Segoe UI", Arial, sans-serif; --weight: 800; --style: normal;
+    --size: 110px; --ls: 2px; --color: #fff; --color2: #ffb3c1; --accent: #ff4d6d;
+    --stroke-w: 3px; --stroke-c: #000; --filter: none;
+    --bg: transparent; --bg-radius: 18px; --fit: 1;
+  }
+  html, body { margin:0; padding:0; background:transparent; overflow:hidden; }
+  body {
+    font-family: var(--font); font-weight: var(--weight); font-style: var(--style);
+    color: var(--color);
+    display:flex; align-items:center; justify-content:center;
+    height:100vh; width:100vw;
+  }
+  .wrap {
+    position:relative; text-align:center; transform: scale(var(--fit));
+    background: var(--bg); border-radius: var(--bg-radius);
+    padding: calc(var(--size) * .12) calc(var(--size) * .35);
+  }
+  .wrap.nobg { padding: 0; }
+  .fx {
+    -webkit-text-stroke: calc(var(--stroke-w) * 2) var(--stroke-c);
+    paint-order: stroke fill;
+    filter: var(--filter);
+  }
+  .fx.half { -webkit-text-stroke-width: var(--stroke-w); }
+  .title { font-size:calc(var(--size) * .28); letter-spacing:calc(var(--ls) + .08em); margin-bottom:.15em; }
+  .timer {
+    font-size:var(--size); line-height:1.05; letter-spacing:var(--ls);
+    font-variant-numeric: tabular-nums; white-space:nowrap;
+    transition: transform .25s cubic-bezier(.3,1.6,.5,1), color .3s;
+  }
+  .grad .timer:not(.ended), .grad .title {
+    background: linear-gradient(180deg, var(--color), var(--color2));
+    -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent;
+  }
+  .timer.bump { transform: scale(1.12); color: var(--accent); }
+  .timer.ended { font-size: calc(var(--size) * .6); color: var(--accent); }
+  .timer.low { animation: pulse 1s infinite; }
+  @keyframes pulse { 50% { color: var(--accent); opacity:.85; } }
+  .pops { position:absolute; left:50%; top:100%; transform:translateX(-50%); width:max-content; max-width:90vw; }
+  .pop {
+    margin-top:.3em; font-size:calc(var(--size) * .3); white-space:nowrap;
+    animation: popIn .5s cubic-bezier(.3,1.5,.5,1) both;
+  }
+  .pop b { color:var(--accent); font-size:1.35em; margin-right:.3em; }
+  .pop.out { animation: popOut .5s ease both; }
+  @keyframes popIn { from { opacity:0; transform:translateY(-.6em) scale(.8); } }
+  @keyframes popOut { to { opacity:0; transform:translateY(.4em); } }
+  .floater {
+    position:absolute; left:50%; top:0; color:var(--accent);
+    font-size:calc(var(--size) * .45); pointer-events:none;
+    animation: float 1.6s ease-out forwards;
+  }
+  @keyframes float { from { opacity:1; transform:translate(-50%, 0); } to { opacity:0; transform:translate(-50%, -1.6em); } }
+</style>
+</head>
+<body>
+<div class="wrap" id="wrap">
+  <div class="title fx half" id="title"></div>
+  <div class="timer fx" id="timer">--:--:--</div>
+  <div class="pops" id="pops"></div>
+</div>
+<script>
+const params = new URLSearchParams(location.search);
+const preview = params.has('preview');
+const $ = id => document.getElementById(id);
+let remaining = 0, running = false, fetchedAt = performance.now(), since = -1;
+let ov = {}, override = {};
+const queue = []; let showing = false;
+
+const sym = { RUB:'₽', UAH:'₴', USD:'$', EUR:'€' };
+const esc = t => String(t).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const p2 = n => String(n).padStart(2, '0');
+const fmt = s => {
+  s = Math.max(0, Math.ceil(s));
+  const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), sec = s % 60;
+  if (opt('format', 'hms') === 'auto' && h === 0) return `${p2(m)}:${p2(sec)}`;
+  return `${p2(h)}:${p2(m)}:${p2(sec)}`;
+};
+const fmtAdd = s => {
+  s = Math.round(s);
+  const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), sec = s % 60;
+  return '+' + (h ? `${h}:${p2(m)}:${p2(sec)}` : `${m}:${p2(sec)}`);
+};
+const hexA = (hex, a) => {
+  const h = String(hex || '#000').replace('#', '');
+  const f = h.length === 3 ? h.split('').map(c => c + c).join('') : h.padEnd(6, '0');
+  return `rgba(${parseInt(f.slice(0,2),16)},${parseInt(f.slice(2,4),16)},${parseInt(f.slice(4,6),16)},${a})`;
+};
+// значение настройки: ссылка (?key=) > предпросмотр из панели > сохранённое
+function opt(k, d) {
+  if (params.has(k)) {
+    const v = params.get(k);
+    return v === 'true' ? true : v === 'false' ? false : (v !== '' && !isNaN(v) ? Number(v) : v);
+  }
+  if (k in override) return override[k];
+  if (k in ov) return ov[k];
+  return d;
+}
+
+let lastFont = null;
+function applyStyle() {
+  const root = document.documentElement.style;
+  const font = String(opt('font_family', 'Rubik') || 'Rubik');
+  if (font !== lastFont) {
+    lastFont = font;
+    const url = window.dtFontUrl && window.dtFontUrl(font);
+    $('gf').href = url || '';
+  }
+  root.setProperty('--font', `"${font.replace(/"/g, '')}", "Segoe UI", Arial, sans-serif`);
+  root.setProperty('--weight', opt('font_weight', 800));
+  root.setProperty('--style', opt('italic', false) ? 'italic' : 'normal');
+  root.setProperty('--size', opt('font_size', 110) + 'px');
+  root.setProperty('--ls', opt('letter_spacing', 2) + 'px');
+  root.setProperty('--color', opt('color', '#ffffff'));
+  root.setProperty('--color2', opt('color2', '#ffb3c1'));
+  root.setProperty('--accent', opt('accent', '#ff4d6d'));
+  // старый формат настроек: outline=false
+  const sw = opt('outline', true) === false ? 0 : Number(opt('outline_width', 3)) || 0;
+  root.setProperty('--stroke-w', sw + 'px');
+  root.setProperty('--stroke-c', opt('outline_color', '#000000'));
+
+  const f = [];
+  if (opt('shadow', true)) f.push(`drop-shadow(0 ${opt('shadow_y', 4)}px ${opt('shadow_blur', 10) / 2}px ${hexA(opt('shadow_color', '#000'), .85)})`);
+  if (opt('glow', false)) {
+    const g = Number(opt('glow_size', 18)), gc = opt('glow_color', '#ff4d6d');
+    f.push(`drop-shadow(0 0 ${g / 2}px ${gc})`, `drop-shadow(0 0 ${g}px ${hexA(gc, .7)})`);
+  }
+  root.setProperty('--filter', f.length ? f.join(' ') : 'none');
+
+  const bg = !!opt('bg', false);
+  root.setProperty('--bg', bg ? hexA(opt('bg_color', '#000'), Number(opt('bg_opacity', 50)) / 100) : 'transparent');
+  root.setProperty('--bg-radius', opt('bg_radius', 18) + 'px');
+  $('wrap').classList.toggle('nobg', !bg);
+  $('wrap').classList.toggle('grad', !!opt('gradient', false));
+
+  const title = opt('title', '');
+  $('title').textContent = title;
+  $('title').style.display = title ? '' : 'none';
+}
+
+async function poll() {
+  try {
+    const r = await fetch(`/api/state?since=${Math.max(since, 0)}`, { cache: 'no-store' });
+    const d = await r.json();
+    remaining = d.remaining; running = d.running; fetchedAt = performance.now();
+    ov = d.overlay || {};
+    applyStyle();
+    if (since < 0) since = d.event_seq;            // при загрузке старые события не показываем
+    else {
+      for (const e of d.events) { if (e.id > since) { queue.push(e); since = e.id; } }
+      if (queue.length && !showing) nextPop();
+    }
+  } catch (e) { /* сервер ещё не запущен — пробуем снова */ }
+  setTimeout(poll, 700);
+}
+
+function nextPop() {
+  const e = queue.shift();
+  if (!e) { showing = false; return; }
+  showing = true;
+  const t = $('timer');
+  if (e.seconds > 0) {
+    t.classList.remove('bump'); void t.offsetWidth; t.classList.add('bump');
+    setTimeout(() => t.classList.remove('bump'), 450);
+    const f = document.createElement('div');
+    f.className = 'floater fx half'; f.textContent = fmtAdd(e.seconds);
+    $('wrap').appendChild(f); setTimeout(() => f.remove(), 1700);
+  }
+  if (opt('show_popups', true) === false) { setTimeout(nextPop, 600); return; }
+  const p = document.createElement('div');
+  p.className = 'pop fx half';
+  const amt = `${Number(e.amount).toLocaleString('ru-RU', {maximumFractionDigits: 2})} ${sym[e.currency] || e.currency}`;
+  p.innerHTML = `<b>${e.seconds > 0 ? fmtAdd(e.seconds) : ''}</b>${esc(e.name)} · ${esc(amt)}`;
+  $('pops').appendChild(p);
+  const dur = queue.length ? 2200 : 4000;
+  setTimeout(() => { p.classList.add('out'); setTimeout(() => { p.remove(); nextPop(); }, 450); }, dur);
+}
+
+function render() {
+  const left = running ? remaining - (performance.now() - fetchedAt) / 1000 : remaining;
+  const t = $('timer');
+  if (left <= 0 && running) {
+    t.textContent = opt('end_text', '') || '00:00:00';
+    t.classList.add('ended'); t.classList.remove('low');
+  } else {
+    t.textContent = fmt(left);
+    t.classList.remove('ended');
+    t.classList.toggle('low', running && left > 0 && left <= 60);
+  }
+  requestAnimationFrame(render);
+}
+
+// предпросмотр в панели: вписываем в окно и принимаем несохранённые настройки
+if (preview) {
+  document.body.style.cssText = 'box-sizing:border-box;padding-bottom:28vh';
+  window.addEventListener('message', ev => {
+    if (ev.origin !== location.origin || !ev.data) return;
+    if (ev.data.type === 'style') { override = ev.data.overlay || {}; applyStyle(); }
+    if (ev.data.type === 'demo') {
+      queue.push({ seconds: 300, name: 'Пример', amount: 500, currency: 'RUB' });
+      if (!showing) nextPop();
+    }
+  });
+  setInterval(() => {
+    const w = $('wrap');
+    const fit = Math.min(1, innerWidth * .94 / w.offsetWidth, innerHeight * .62 / w.offsetHeight);
+    document.documentElement.style.setProperty('--fit', fit.toFixed(3));
+  }, 300);
+}
+poll(); render();
+</script>
+</body>
+</html>

@@ -1,0 +1,8 @@
+# Сборка под LLVM-MinGW (установлен на этом ПК).
+# Программа собирается под цель gnullvm; build-скрипты (цель gnu) линкуются через
+# обёртку, которая подставляет libgcc/libgcc_eh из LLVM-MinGW (compiler-rt и libunwind).
+[build]
+target = "x86_64-pc-windows-gnullvm"
+
+[target.x86_64-pc-windows-gnu]
+linker = ".cargo/host-linker.cmd"
