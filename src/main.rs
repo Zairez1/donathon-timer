@@ -5,6 +5,7 @@
 #![windows_subsystem = "windows"]
 
 mod core;
+mod hotkeys;
 mod net;
 mod presets;
 mod services;
@@ -165,12 +166,17 @@ struct App {
     upd: update::UpdState,
     next_check: Instant,
     _tray: Option<TrayIcon>,
+    hk: hotkeys::Handle,
+    /// какую горячую клавишу сейчас назначаем
+    capturing: Option<usize>,
+    capture_msg: String,
 }
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>, core: Shared, port: u16, start_hidden: bool) -> Self {
         setup_style(&cc.egui_ctx);
         let tray = make_tray(cc.egui_ctx.clone(), core.clone(), port);
+        let hk = hotkeys::start(core.clone(), cc.egui_ctx.clone());
         let ctx = cc.egui_ctx.clone();
         net::set_show_hook(Box::new(move || show_main(&ctx)));
         App {
@@ -201,6 +207,9 @@ impl App {
             upd: update::new_state(),
             next_check: Instant::now() + Duration::from_secs(5),
             _tray: tray,
+            hk,
+            capturing: None,
+            capture_msg: String::new(),
         }
     }
 
@@ -624,6 +633,12 @@ impl eframe::App for App {
         if c.cfg != before {
             self.dirty_since = Some(Instant::now());
         }
+        if c.cfg.hotkeys != before.hotkeys {
+            self.hk.reload();
+        }
+        if self.tab != Tab::Timer {
+            self.stop_capture();
+        }
         if let Some(t) = self.dirty_since {
             if t.elapsed() > Duration::from_millis(400) {
                 c.save_config();
@@ -686,6 +701,8 @@ impl App {
         if c.st.total_added > 0.0 {
             hint(ui, &format!("Всего добавлено донатами и кнопками: {}", fmt_hms(c.st.total_added)));
         }
+
+        self.ui_hotkeys(ui, c);
 
         section(ui, "ПРОВЕРКА");
         // все элементы строки одной высоты и по центру
@@ -1645,6 +1662,132 @@ impl App {
 }
 
 /// Примерный вид таймера: цвет, обводка, тень, свечение, подложка.
+impl App {
+    fn stop_capture(&mut self) {
+        if self.capturing.take().is_some() {
+            self.hk.suspended.store(false, std::sync::atomic::Ordering::SeqCst);
+            self.hk.reload();
+        }
+    }
+
+    fn ui_hotkeys(&mut self, ui: &mut egui::Ui, c: &mut Core) {
+        section(ui, "ГОРЯЧИЕ КЛАВИШИ");
+        // ждём нажатия нового сочетания
+        if let Some(i) = self.capturing {
+            let events = ui.input(|inp| inp.events.clone());
+            for e in events {
+                let egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } = e else { continue };
+                let key = physical_key.unwrap_or(key);
+                if key == egui::Key::Escape {
+                    self.capture_msg.clear();
+                    self.stop_capture();
+                    break;
+                }
+                if hotkeys::vk(key).is_none() {
+                    self.capture_msg = "Эту клавишу назначить нельзя — выбери другую".into();
+                    continue;
+                }
+                if !(modifiers.ctrl || modifiers.alt || modifiers.shift) && !hotkeys::ok_without_mods(key) {
+                    self.capture_msg = "Добавь Ctrl, Alt или Shift — одна буква будет мешать в игре и чате (без них можно F1–F24, PageUp и т. п.)".into();
+                    continue;
+                }
+                let mut new = c.cfg.hotkeys.list.get(i).cloned().unwrap_or_default();
+                new.key = key.name().to_string();
+                new.ctrl = modifiers.ctrl;
+                new.alt = modifiers.alt;
+                new.shift = modifiers.shift;
+                let same = |h: &hotkeys::Hotkey| h.key == new.key && h.ctrl == new.ctrl && h.alt == new.alt && h.shift == new.shift;
+                if let Some(other) = c.cfg.hotkeys.list.iter().enumerate().find(|(j, h)| *j != i && same(h)) {
+                    self.capture_msg = format!("{} уже стоит на «{}»", new.combo_text(), other.1.action_text());
+                    continue;
+                }
+                if let Some(h) = c.cfg.hotkeys.list.get_mut(i) {
+                    *h = new;
+                }
+                self.capture_msg.clear();
+                self.stop_capture();
+                break;
+            }
+        }
+
+        ui.checkbox(&mut c.cfg.hotkeys.enabled, "включены — работают в игре и когда окно свёрнуто");
+        let status = self.hk.status.lock().unwrap().clone();
+        let mut remove = None;
+        let mut start_capture = None;
+        let mut cancel = false;
+        egui::Grid::new("hotkeys").num_columns(4).spacing([8.0, 6.0]).show(ui, |ui| {
+            for (i, h) in c.cfg.hotkeys.list.iter_mut().enumerate() {
+                let capturing = self.capturing == Some(i);
+                let text = if capturing { "нажми сочетание…".to_string() } else { h.combo_text() };
+                let col = if capturing { ACCENT_HI } else if h.key.is_empty() { MUTED } else { TEXT };
+                let r = ui
+                    .add(egui::Button::new(RichText::new(text).color(col)).min_size(Vec2::new(150.0, 0.0)))
+                    .on_hover_text("Нажми и затем нужное сочетание клавиш. Esc — отмена.");
+                if r.clicked() {
+                    if capturing {
+                        cancel = true;
+                    } else {
+                        start_capture = Some(i);
+                    }
+                    r.surrender_focus();
+                }
+                let act = if h.action == "toggle" { "Пауза / старт" } else { "Время" };
+                egui::ComboBox::from_id_salt(("hk_act", i)).selected_text(act).width(120.0).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut h.action, "toggle".to_string(), "Пауза / старт");
+                    ui.selectable_value(&mut h.action, "add".to_string(), "Добавить / убрать время");
+                });
+                if h.action == "add" {
+                    ui.add(egui::DragValue::new(&mut h.minutes).range(-600.0..=600.0).speed(0.5).custom_formatter(|v, _| { let v = (v * 10.0).round() / 10.0; if v.fract() == 0.0 { format!("{v:+.0} мин") } else { format!("{v:+.1} мин") } }).custom_parser(|t| t.trim().trim_end_matches("мин").trim().replace('−', "-").replace(',', ".").parse().ok()))
+                        .on_hover_text("Минус — убрать время");
+                } else {
+                    ui.label("");
+                }
+                ui.horizontal(|ui| {
+                    if ui.small_button("убрать").clicked() {
+                        remove = Some(i);
+                    }
+                    if let Some(err) = status.get(i).filter(|s| !s.is_empty()) {
+                        ui.label(RichText::new(err).color(ERR));
+                    }
+                });
+                ui.end_row();
+            }
+        });
+        if cancel {
+            self.capture_msg.clear();
+            self.stop_capture();
+        }
+        if let Some(i) = start_capture {
+            self.capture_msg.clear();
+            self.capturing = Some(i);
+            self.hk.suspended.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.hk.reload();
+        }
+        if let Some(i) = remove {
+            c.cfg.hotkeys.list.remove(i);
+            self.stop_capture();
+        }
+        if !self.capture_msg.is_empty() {
+            ui.label(RichText::new(&self.capture_msg).color(WARN));
+        }
+        ui.horizontal(|ui| {
+            if ui.button("+ Добавить клавишу").clicked() {
+                c.cfg.hotkeys.list.push(hotkeys::Hotkey::default());
+                self.capture_msg.clear();
+                self.capturing = Some(c.cfg.hotkeys.list.len() - 1);
+                self.hk.suspended.store(true, std::sync::atomic::Ordering::SeqCst);
+                self.hk.reload();
+            }
+            if ui.button("Как было").on_hover_text("Вернуть стандартные клавиши").clicked() {
+                c.cfg.hotkeys.list = hotkeys::Hotkeys::default().list;
+                self.stop_capture();
+            }
+            ui.checkbox(&mut c.cfg.hotkeys.sound, "звук при нажатии");
+        });
+        hint(ui, "Если клавиша «занята другой программой» — её уже забрал Discord, OBS или игра; назначь другую.");
+    }
+}
+
 fn preview(ui: &mut egui::Ui, ov: &Overlay, text: &str) {
     let has_title = !ov.title.is_empty();
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), if has_title { 150.0 } else { 120.0 }), egui::Sense::hover());

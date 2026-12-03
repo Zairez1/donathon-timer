@@ -1,6 +1,6 @@
 [package]
 name = "donathon-timer"
-version = "2.6.0"
+version = "2.7.0"
 edition = "2021"
 description = "РўР°Р№РјРµСЂ РґРѕРЅР°С‚РѕРЅР° РґР»СЏ OBS: DonatePay + Donatello"
 
@@ -19,7 +19,7 @@ ureq = { version = "2.10", default-features = false, features = ["json", "native
 native-tls = "0.2"
 winreg = "0.52"
 tungstenite = { version = "0.24", default-features = false, features = ["handshake", "native-tls"] }
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Threading", "Win32_System_Diagnostics_Debug"] }
 
 [profile.release]
 opt-level = 3

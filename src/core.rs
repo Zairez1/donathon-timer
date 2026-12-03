@@ -197,6 +197,7 @@ pub struct Config {
     pub my_styles: Vec<crate::presets::Preset>,
     pub twitch: Twitch,
     pub stats: crate::stats::StatsCfg,
+    pub hotkeys: crate::hotkeys::Hotkeys,
 }
 
 // ------------------------------------------------------------------ Twitch
@@ -291,6 +292,7 @@ impl Default for Config {
             my_styles: vec![],
             twitch: Twitch::default(),
             stats: Default::default(),
+            hotkeys: Default::default(),
         }
     }
 }
