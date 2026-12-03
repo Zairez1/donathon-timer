@@ -6,6 +6,7 @@
 
 mod core;
 mod net;
+mod services;
 mod update;
 mod win;
 
@@ -229,7 +230,8 @@ struct App {
     core: Shared,
     port: u16,
     tab: Tab,
-    tokens: [String; 2],
+    tokens: [String; services::COUNT],
+    da_setup: bool,
     set_h: u32,
     set_m: u32,
     confirm_reset: bool,
@@ -257,6 +259,7 @@ impl App {
             port,
             tab: Tab::Timer,
             tokens: Default::default(),
+            da_setup: false,
             set_h: 1,
             set_m: 0,
             confirm_reset: false,
@@ -357,6 +360,21 @@ fn make_tray(ctx: egui::Context, core: Shared, port: u16) -> Option<TrayIcon> {
         .with_menu_on_left_click(false)
         .build()
         .ok()
+}
+
+/// Значок сервиса: цветная плашка с буквами
+fn badge(ui: &mut egui::Ui, info: &services::SvcInfo, size: f32) {
+    let w = if info.badge.len() > 2 { size * 1.35 } else { size };
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, size), egui::Sense::hover());
+    let [r, g, b] = info.color;
+    let p = ui.painter();
+    p.rect_filled(rect, size * 0.26, Color32::from_rgb(r, g, b));
+    if info.color.iter().all(|&c| c < 40) {
+        p.rect_stroke(rect, size * 0.26, Stroke::new(1.0_f32, Color32::from_gray(90)));
+    }
+    let [tr, tg, tb] = info.badge_text;
+    let fs = if info.badge.len() > 2 { size * 0.36 } else if info.badge.len() == 2 { size * 0.42 } else { size * 0.55 };
+    p.text(rect.center(), Align2::CENTER_CENTER, info.badge, FontId::new(fs, FontFamily::Name("bold".into())), Color32::from_rgb(tr, tg, tb));
 }
 
 fn section(ui: &mut egui::Ui, title: &str) {
@@ -579,58 +597,77 @@ impl App {
     }
 
     fn ui_services(&mut self, ui: &mut egui::Ui, c: &mut Core) {
-        let infos = [
-            ("DonatePay", "API-ключ DonatePay", "Ключ: donatepay.ru → Настройки → API. Валюта — ₽. Проверка раз в 20 сек (лимит DonatePay)."),
-            ("Donatello", "API-токен Donatello", "Токен: donatello.to → Панель → Інтеграції / API. Обычно ₴. Проверка раз в 10 сек."),
-        ];
-        for (i, (name, placeholder, help)) in infos.iter().enumerate() {
+        hint(ui, "Подключи один или несколько сервисов — донаты со всех добавляют время в один таймер.");
+        for i in 0..services::COUNT {
+            let info = &services::SERVICES[i];
             ui.add_space(6.0);
-            egui::Frame::group(ui.style()).rounding(8.0).inner_margin(10.0).show(ui, |ui| {
+            egui::Frame::group(ui.style()).rounding(10.0).inner_margin(10.0).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 let st = c.status[i].clone();
-                let svc = if i == 0 { &mut c.cfg.donatepay } else { &mut c.cfg.donatello };
                 let mut poke = false;
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(*name).size(17.0).strong());
+                    badge(ui, info, 34.0);
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(info.name).size(17.0).strong());
+                        if ui.link(RichText::new(info.site.trim_start_matches("https://")).size(12.0)).clicked() {
+                            ui.ctx().open_url(egui::OpenUrl::new_tab(info.site));
+                        }
+                    });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.checkbox(&mut svc.enabled, "включён").changed() {
+                        if ui.checkbox(&mut c.cfg.svc_mut(i).enabled, "включён").changed() {
                             poke = true;
                         }
                     });
                 });
-                let has = !svc.token.trim().is_empty();
-                let hint_text = if has {
-                    let t = svc.token.trim();
-                    let tail: String = t.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
-                    format!("ключ сохранён (…{tail}) — вставь новый, чтобы заменить")
+                ui.add_space(2.0);
+                if i == services::DONATIONALERTS {
+                    poke |= self.ui_da(ui, c);
                 } else {
-                    placeholder.to_string()
-                };
-                ui.horizontal(|ui| {
-                    let r = ui.add(
-                        egui::TextEdit::singleline(&mut self.tokens[i])
-                            .password(true)
-                            .hint_text(hint_text)
-                            .desired_width(ui.available_width() - 110.0),
-                    );
-                    let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if (ui.button("Сохранить").clicked() || enter) && !self.tokens[i].trim().is_empty() {
-                        svc.token = self.tokens[i].trim().to_string();
-                        svc.enabled = true;
-                        self.tokens[i].clear();
+                    let svc = c.cfg.svc_mut(i);
+                    let has = !svc.token.trim().is_empty();
+                    let hint_text = if has {
+                        let t = svc.token.trim();
+                        let tail: String = t.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect();
+                        format!("ключ сохранён (…{tail}) — вставь новый, чтобы заменить")
+                    } else {
+                        info.token_label.to_string()
+                    };
+                    ui.horizontal(|ui| {
+                        let r = ui.add(
+                            egui::TextEdit::singleline(&mut self.tokens[i])
+                                .password(true)
+                                .hint_text(hint_text)
+                                .desired_width(ui.available_width() - 110.0),
+                        );
+                        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if (ui.button("Сохранить").clicked() || enter) && !self.tokens[i].trim().is_empty() {
+                            svc.token = self.tokens[i].trim().to_string();
+                            svc.enabled = true;
+                            self.tokens[i].clear();
+                            poke = true;
+                        }
+                    });
+                    if i == services::MONOBANK {
+                        ui.horizontal(|ui| {
+                            ui.label("Банка:");
+                            let r = ui.add(egui::TextEdit::singleline(&mut svc.account).hint_text("название (пусто = первая банка)").desired_width(220.0));
+                            if r.lost_focus() {
+                                poke = true;
+                            }
+                        });
+                    }
+                    if has && ui.small_button("Удалить ключ").clicked() {
+                        svc.token.clear();
+                        svc.enabled = false;
                         poke = true;
                     }
-                });
-                if has && ui.small_button("Удалить ключ").clicked() {
-                    svc.token.clear();
-                    svc.enabled = false;
-                    poke = true;
                 }
+                let svc = c.cfg.svc(i);
                 let (enabled, has) = (svc.enabled, !svc.token.trim().is_empty());
                 let (col, text) = if !enabled {
                     (MUTED, "выключен".to_string())
                 } else if !has {
-                    (WARN, "нужен ключ".to_string())
+                    (WARN, if i == services::DONATIONALERTS { "нужно войти".to_string() } else { "нужен ключ".to_string() })
                 } else if poke {
                     (MUTED, "подключаюсь…".to_string())
                 } else {
@@ -638,7 +675,8 @@ impl App {
                         Some(true) => (
                             OK,
                             format!(
-                                "подключён · проверено {}{}",
+                                "подключён{} · проверено {}{}",
+                                if st.detail.is_empty() { String::new() } else { format!(" ({})", st.detail) },
                                 ago(st.last),
                                 if st.count > 0 { format!(" · новых донатов: {}", st.count) } else { String::new() }
                             ),
@@ -648,7 +686,7 @@ impl App {
                     }
                 };
                 ui.label(RichText::new(format!("● {text}")).color(col));
-                hint(ui, help);
+                hint(ui, info.help);
                 if poke {
                     c.status[i] = Default::default();
                     c.poke[i] = true;
@@ -658,9 +696,65 @@ impl App {
             });
         }
         ui.add_space(6.0);
-        hint(ui, "Донаты, сделанные до подключения ключа, не считаются — время добавляют только новые.");
+        hint(ui, "Донаты, сделанные до подключения, не считаются — время добавляют только новые. Валюту каждого доната программа берёт из сервиса, а время считает по вкладке «Правила».");
     }
 
+    /// DonationAlerts: своё приложение + вход через браузер. Возвращает true, если что-то поменялось.
+    fn ui_da(&mut self, ui: &mut egui::Ui, c: &mut Core) -> bool {
+        let mut poke = false;
+        let redirect = net::da_redirect(self.port);
+        let logged = !c.cfg.donationalerts.token.trim().is_empty();
+        let s = &mut c.cfg.donationalerts;
+        if !logged || self.da_setup {
+            hint(ui, "1. Открой donationalerts.com/application/clients → «Создать приложение».");
+            ui.horizontal_wrapped(|ui| {
+                hint(ui, "2. Название любое, в поле «URL перенаправления» вставь:");
+                ui.label(RichText::new(&redirect).monospace().color(Color32::WHITE));
+                if ui.small_button("копировать").clicked() {
+                    win::copy_to_clipboard(&redirect);
+                    self.toast("Скопировано");
+                }
+            });
+            if ui.small_button("Открыть страницу приложений DonationAlerts").clicked() {
+                ui.ctx().open_url(egui::OpenUrl::new_tab("https://www.donationalerts.com/application/clients"));
+            }
+            hint(ui, "3. Скопируй сюда «ID приложения» и «API ключ», затем нажми «Войти».");
+            egui::Grid::new("da_grid").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
+                ui.label("ID приложения");
+                ui.add(egui::TextEdit::singleline(&mut s.client_id).desired_width(240.0));
+                ui.end_row();
+                ui.label("API ключ");
+                ui.add(egui::TextEdit::singleline(&mut s.client_secret).password(true).desired_width(240.0));
+                ui.end_row();
+            });
+        }
+        let ready = !s.client_id.trim().is_empty() && !s.client_secret.trim().is_empty();
+        ui.horizontal_wrapped(|ui| {
+            let label = if logged { "Войти заново" } else { "Войти через DonationAlerts" };
+            if ui.add_enabled(ready, egui::Button::new(RichText::new(label).strong())).clicked() {
+                let state = format!("{:x}{:x}", now().to_bits(), std::process::id());
+                c.da_state = state.clone();
+                let url = net::da_auth_url(&c.cfg.donationalerts.client_id, self.port, &state);
+                ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                self.da_setup = false;
+                self.toast("Открыл браузер — разреши доступ");
+            }
+            let s = &mut c.cfg.donationalerts;
+            if logged {
+                if ui.small_button(if self.da_setup { "скрыть настройки" } else { "настройки приложения" }).clicked() {
+                    self.da_setup = !self.da_setup;
+                }
+                if ui.small_button("Выйти").clicked() {
+                    s.token.clear();
+                    s.refresh_token.clear();
+                    s.expires_at = 0.0;
+                    s.enabled = false;
+                    poke = true;
+                }
+            }
+        });
+        poke
+    }
     fn ui_rules(&mut self, ui: &mut egui::Ui, c: &mut Core) {
         section(ui, "СКОЛЬКО ВРЕМЕНИ ЗА ДОНАТ");
         egui::Grid::new("rates").num_columns(5).spacing([8.0, 8.0]).show(ui, |ui| {
@@ -849,6 +943,9 @@ impl App {
         }
         for e in &c.st.log {
             ui.horizontal_wrapped(|ui| {
+                if let Some(info) = services::by_name(&e.source) {
+                    badge(ui, info, 20.0);
+                }
                 ui.label(RichText::new(fmt_add(e.seconds)).color(ACCENT).strong());
                 ui.label(RichText::new(&e.name).strong());
                 ui.label(format!("· {} {}", (e.amount * 100.0).round() / 100.0, sym(&e.currency)));

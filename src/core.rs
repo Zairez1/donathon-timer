@@ -36,6 +36,22 @@ pub fn log(msg: &str) {
 pub struct Service {
     pub enabled: bool,
     pub token: String,
+    /// DonationAlerts: своё приложение (ID + API-ключ) и токен обновления
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub client_id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub client_secret: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub refresh_token: String,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub expires_at: f64,
+    /// Monobank: название банки (пусто = первая банка)
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub account: String,
+}
+
+fn is_zero(v: &f64) -> bool {
+    *v == 0.0
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq)]
@@ -132,6 +148,9 @@ impl Default for Overlay {
 pub struct Config {
     pub donatepay: Service,
     pub donatello: Service,
+    pub donationalerts: Service,
+    pub streamelements: Service,
+    pub monobank: Service,
     /// За каждые `amount` единиц валюты — `seconds` секунд (пропорционально)
     pub rates: BTreeMap<String, Rate>,
     pub multiplier: f64,
@@ -149,6 +168,9 @@ impl Default for Config {
         Config {
             donatepay: Service::default(),
             donatello: Service::default(),
+            donationalerts: Service::default(),
+            streamelements: Service::default(),
+            monobank: Service::default(),
             rates,
             multiplier: 1.0,
             max_hours: 0.0,
@@ -158,7 +180,37 @@ impl Default for Config {
     }
 }
 
+impl Config {
+    pub fn svc(&self, i: usize) -> &Service {
+        match i {
+            0 => &self.donatepay,
+            1 => &self.donatello,
+            2 => &self.donationalerts,
+            3 => &self.streamelements,
+            _ => &self.monobank,
+        }
+    }
+    pub fn svc_mut(&mut self, i: usize) -> &mut Service {
+        match i {
+            0 => &mut self.donatepay,
+            1 => &mut self.donatello,
+            2 => &mut self.donationalerts,
+            3 => &mut self.streamelements,
+            _ => &mut self.monobank,
+        }
+    }
+}
+
 // ------------------------------------------------------------------ состояние
+
+/// Какие донаты сервиса уже засчитаны (для новых сервисов)
+#[derive(Serialize, Deserialize, Clone, Default)]
+#[serde(default)]
+pub struct Seen {
+    pub token_hash: String,
+    pub init: bool,
+    pub ids: Vec<String>,
+}
 
 #[derive(Serialize, Deserialize, Clone, Default)]
 #[serde(default)]
@@ -188,6 +240,7 @@ pub struct State {
     pub dl_seen: Vec<String>,
     pub dl_init: bool,
     pub dl_token_hash: String,
+    pub seen: BTreeMap<String, Seen>,
 }
 impl Default for State {
     fn default() -> Self {
@@ -204,6 +257,7 @@ impl Default for State {
             dl_seen: vec![],
             dl_init: false,
             dl_token_hash: String::new(),
+            seen: BTreeMap::new(),
         }
     }
 }
@@ -214,15 +268,21 @@ pub struct SvcStatus {
     pub last: f64,
     pub error: String,
     pub count: u32,
+    /// что показать рядом со статусом (например, название банки)
+    pub detail: String,
 }
+
+pub const SVC_COUNT: usize = crate::services::COUNT;
 
 pub struct Core {
     pub cfg: Config,
     pub st: State,
-    /// 0 = DonatePay, 1 = Donatello
-    pub status: [SvcStatus; 2],
+    /// по индексам services::SERVICES
+    pub status: [SvcStatus; SVC_COUNT],
     /// просьба к опросчику проверить сервис сразу (после смены ключа)
-    pub poke: [bool; 2],
+    pub poke: [bool; SVC_COUNT],
+    /// защита входа через DonationAlerts (параметр state)
+    pub da_state: String,
 }
 
 fn read_json<T: DeserializeOwned + Default>(name: &str) -> T {
@@ -248,7 +308,37 @@ fn write_json<T: Serialize>(name: &str, v: &T) {
 
 impl Core {
     pub fn load() -> Self {
-        Core { cfg: read_json("config.json"), st: read_json("state.json"), status: Default::default(), poke: [false; 2] }
+        Core::new(read_json("config.json"), read_json("state.json"))
+    }
+
+    pub fn new(cfg: Config, st: State) -> Self {
+        Core { cfg, st, status: Default::default(), poke: [false; SVC_COUNT], da_state: String::new() }
+    }
+
+    /// Засчитать новые донаты сервиса. `items` — (id, имя, сумма, валюта, сообщение), сначала новые.
+    /// При первом опросе с этим ключом всё, что уже есть, только запоминается.
+    pub fn take_new(&mut self, source: &str, key: &str, token_hash: &str, items: &[(String, String, f64, String, String)]) -> usize {
+        let seen = self.st.seen.entry(key.to_string()).or_default();
+        if seen.token_hash != token_hash {
+            *seen = Seen { token_hash: token_hash.to_string(), ..Default::default() };
+        }
+        if !seen.init {
+            seen.ids = items.iter().map(|it| it.0.clone()).take(300).collect();
+            seen.init = true;
+            self.save_state();
+            return 0;
+        }
+        let new: Vec<_> = items.iter().filter(|it| !seen.ids.contains(&it.0)).cloned().collect();
+        for (id, name, amount, cur, msg) in new.iter().rev() {
+            self.handle_donation(source, name, *amount, cur, msg);
+            let seen = self.st.seen.get_mut(key).unwrap();
+            seen.ids.insert(0, id.clone());
+        }
+        if let Some(s) = self.st.seen.get_mut(key) {
+            s.ids.truncate(300);
+        }
+        self.save_state();
+        new.len()
     }
 
     pub fn save_config(&self) {
@@ -368,7 +458,26 @@ mod tests {
     use super::*;
 
     fn core() -> Core {
-        Core { cfg: Config::default(), st: State::default(), status: Default::default(), poke: [false; 2] }
+        Core::new(Config::default(), State::default())
+    }
+
+    #[test]
+    fn new_services_count_only_new_donations() {
+        let mut c = core();
+        c.st.remaining = 0.0;
+        let it = |id: &str, amt: f64| (id.to_string(), "Петя".to_string(), amt, "RUB".to_string(), String::new());
+        // первый опрос: старые донаты не считаются
+        assert_eq!(c.take_new("DonationAlerts", "donationalerts", "h1", &[it("2", 100.0), it("1", 100.0)]), 0);
+        assert_eq!(c.remaining(), 0.0);
+        // пришёл новый
+        assert_eq!(c.take_new("DonationAlerts", "donationalerts", "h1", &[it("3", 200.0), it("2", 100.0)]), 1);
+        assert_eq!(c.remaining().round(), 120.0);
+        assert_eq!(c.st.log[0].source, "DonationAlerts");
+        // повтор не считается
+        assert_eq!(c.take_new("DonationAlerts", "donationalerts", "h1", &[it("3", 200.0)]), 0);
+        // сменили ключ — снова только запоминаем
+        assert_eq!(c.take_new("DonationAlerts", "donationalerts", "h2", &[it("9", 999.0)]), 0);
+        assert_eq!(c.remaining().round(), 120.0);
     }
 
     #[test]
