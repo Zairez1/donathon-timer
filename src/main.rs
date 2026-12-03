@@ -8,6 +8,7 @@ mod core;
 mod hotkeys;
 mod net;
 mod presets;
+mod rates;
 mod services;
 mod stats;
 mod twitch;
@@ -85,7 +86,8 @@ fn ago(ts: f64) -> String {
     match s {
         0..=59 => format!("{s} сек назад"),
         60..=3599 => format!("{} мин назад", s / 60),
-        _ => format!("{} ч назад", s / 3600),
+        3600..=86399 => format!("{} ч назад", s / 3600),
+        _ => format!("{} дн. назад", s / 86400),
     }
 }
 
@@ -177,6 +179,7 @@ impl App {
         setup_style(&cc.egui_ctx);
         let tray = make_tray(cc.egui_ctx.clone(), core.clone(), port);
         let hk = hotkeys::start(core.clone(), cc.egui_ctx.clone());
+        rates::watch(core.clone(), cc.egui_ctx.clone());
         let ctx = cc.egui_ctx.clone();
         net::set_show_hook(Box::new(move || show_main(&ctx)));
         App {
@@ -1487,14 +1490,15 @@ impl App {
             section(ui, "ТОП ДОНАТЕРОВ");
             for (i, (name, sum)) in rep.top.iter().enumerate() {
                 ui.horizontal(|ui| {
-                    let medal = match i {
-                        0 => "🥇",
-                        1 => "🥈",
-                        2 => "🥉",
-                        _ => "",
+                    // золото, серебро, бронза — цветом места (эмодзи-медалей нет в шрифте)
+                    let place = match i {
+                        0 => Color32::from_rgb(232, 196, 104),
+                        1 => Color32::from_rgb(196, 202, 214),
+                        2 => Color32::from_rgb(214, 150, 102),
+                        _ => MUTED,
                     };
-                    ui.label(RichText::new(format!("{}.", i + 1)).color(MUTED));
-                    ui.label(RichText::new(format!("{name} {medal}")).strong());
+                    ui.label(RichText::new(format!("{}.", i + 1)).color(place).strong());
+                    ui.label(RichText::new(name).strong().color(if i < 3 { place } else { TEXT }));
                     ui.label(RichText::new(format!("{} {bs}", fmt_money(*sum))).color(ACCENT));
                 });
             }
@@ -1540,7 +1544,30 @@ impl App {
                 ui.add(egui::DragValue::new(v).range(0.0..=1_000_000.0).speed(0.1).max_decimals(2).suffix(" ₽"));
             }
         });
-        hint(ui, "Курсы к рублю задаёшь сам — программа не берёт их из интернета.");
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut c.cfg.stats.auto_rates, "обновлять курс сам раз в неделю");
+            let busy = c.rates_msg == "обновляю…";
+            if ui.add_enabled(!busy, egui::Button::new("Обновить сейчас")).clicked() {
+                c.rates_msg = "обновляю…".into();
+                rates::update_now(&self.core, ui.ctx());
+            }
+        });
+        let info = if c.cfg.stats.rates_at > 0.0 {
+            let next = if c.cfg.stats.auto_rates {
+                let left = ((c.cfg.stats.rates_at + rates::WEEK - now()) / 86400.0).ceil().max(0.0);
+                if left > 0.0 { format!(", следующее — через {left:.0} дн.") } else { ", следующее — скоро".into() }
+            } else {
+                String::new()
+            };
+            format!("Курс: {} (обновлён {}){next}", c.cfg.stats.rates_source, ago(c.cfg.stats.rates_at))
+        } else {
+            "Курсы ещё не обновлялись из интернета — сейчас стоят примерные.".into()
+        };
+        hint(ui, &info);
+        if !c.rates_msg.is_empty() {
+            ui.label(RichText::new(format!("Курсы: {}", c.rates_msg)).color(if c.rates_msg == "обновляю…" { MUTED } else { WARN }));
+        }
+        hint(ui, "Курс можно поправить руками — но при автообновлении он заменится официальным через неделю.");
 
         // --- кнопки
         ui.add_space(10.0);

@@ -40,6 +40,12 @@ pub struct StatsCfg {
     pub fees: BTreeMap<String, f64>,
     /// сколько получает стример с одной подписки Twitch, $
     pub sub_usd: f64,
+    /// раз в неделю брать курсы из интернета
+    pub auto_rates: bool,
+    /// когда курсы обновлялись (unix-время), 0 — ни разу
+    pub rates_at: f64,
+    /// откуда взяты: «ЦБ РФ на 2026-12-03»
+    pub rates_source: String,
 }
 
 impl Default for StatsCfg {
@@ -50,7 +56,7 @@ impl Default for StatsCfg {
             .iter()
             .map(|(k, v)| (k.to_string(), *v))
             .collect();
-        StatsCfg { base: "RUB".into(), rates, fees, sub_usd: 2.5 }
+        StatsCfg { base: "RUB".into(), rates, fees, sub_usd: 2.5, auto_rates: true, rates_at: 0.0, rates_source: String::new() }
     }
 }
 

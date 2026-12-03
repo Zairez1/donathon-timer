@@ -409,6 +409,8 @@ pub struct Core {
     pub tw_status: [SvcStatus; 2],
     pub tw_poke: bool,
     pub tw_state: String,
+    /// состояние обновления курсов (для окна)
+    pub rates_msg: String,
 }
 
 fn read_json<T: DeserializeOwned + Default>(name: &str) -> T {
@@ -461,6 +463,7 @@ impl Core {
             tw_status: Default::default(),
             tw_poke: false,
             tw_state: String::new(),
+            rates_msg: String::new(),
         }
     }
 
