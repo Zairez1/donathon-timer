@@ -157,6 +157,8 @@ pub struct Config {
     pub max_hours: f64,
     pub app: AppOpts,
     pub overlay: Overlay,
+    /// свои стили — хранятся только у этого пользователя
+    pub my_styles: Vec<crate::presets::Preset>,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -176,6 +178,7 @@ impl Default for Config {
             max_hours: 0.0,
             app: AppOpts::default(),
             overlay: Overlay::default(),
+            my_styles: vec![],
         }
     }
 }

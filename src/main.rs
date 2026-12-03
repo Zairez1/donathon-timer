@@ -6,6 +6,7 @@
 
 mod core;
 mod net;
+mod presets;
 mod services;
 mod update;
 mod win;
@@ -102,117 +103,6 @@ fn show_main(ctx: &egui::Context) {
     ctx.request_repaint();
 }
 
-// ------------------------------------------------------------------ готовые стили
-
-fn apply_preset(ov: &mut Overlay, name: &str) {
-    let s = |v: &str| v.to_string();
-    match name {
-        "Классика" => {
-            ov.font_family = s("Rubik");
-            ov.font_weight = 800.0;
-            ov.italic = false;
-            ov.letter_spacing = 2.0;
-            ov.color = s("#ffffff");
-            ov.gradient = false;
-            ov.accent = s("#ff4d6d");
-            ov.outline_width = 3.0;
-            ov.outline_color = s("#000000");
-            ov.shadow = true;
-            ov.shadow_color = s("#000000");
-            ov.shadow_blur = 10.0;
-            ov.shadow_y = 4.0;
-            ov.glow = false;
-            ov.bg = false;
-        }
-        "Неон" => {
-            ov.font_family = s("Tektur");
-            ov.font_weight = 700.0;
-            ov.italic = false;
-            ov.letter_spacing = 3.0;
-            ov.color = s("#ffffff");
-            ov.gradient = false;
-            ov.accent = s("#00e5ff");
-            ov.outline_width = 0.0;
-            ov.shadow = false;
-            ov.glow = true;
-            ov.glow_color = s("#00e5ff");
-            ov.glow_size = 24.0;
-            ov.bg = false;
-        }
-        "Розовый градиент" => {
-            ov.font_family = s("Unbounded");
-            ov.font_weight = 900.0;
-            ov.italic = false;
-            ov.letter_spacing = 0.0;
-            ov.color = s("#ffffff");
-            ov.gradient = true;
-            ov.color2 = s("#ff7aa2");
-            ov.accent = s("#ff4d6d");
-            ov.outline_width = 4.0;
-            ov.outline_color = s("#2a0012");
-            ov.shadow = true;
-            ov.shadow_color = s("#2a0012");
-            ov.shadow_blur = 0.0;
-            ov.shadow_y = 6.0;
-            ov.glow = false;
-            ov.bg = false;
-        }
-        "Ретро" => {
-            ov.font_family = s("Press Start 2P");
-            ov.font_weight = 400.0;
-            ov.italic = false;
-            ov.letter_spacing = 0.0;
-            ov.color = s("#ffe066");
-            ov.gradient = false;
-            ov.accent = s("#ff5e5e");
-            ov.outline_width = 4.0;
-            ov.outline_color = s("#000000");
-            ov.shadow = true;
-            ov.shadow_color = s("#000000");
-            ov.shadow_blur = 0.0;
-            ov.shadow_y = 7.0;
-            ov.glow = false;
-            ov.bg = false;
-        }
-        "Киберпанк" => {
-            ov.font_family = s("Orbitron");
-            ov.font_weight = 900.0;
-            ov.italic = true;
-            ov.letter_spacing = 4.0;
-            ov.color = s("#fcee0a");
-            ov.gradient = false;
-            ov.accent = s("#ff003c");
-            ov.outline_width = 2.0;
-            ov.outline_color = s("#000000");
-            ov.shadow = false;
-            ov.glow = true;
-            ov.glow_color = s("#ff003c");
-            ov.glow_size = 14.0;
-            ov.bg = false;
-        }
-        "Минимал" => {
-            ov.font_family = s("Montserrat");
-            ov.font_weight = 700.0;
-            ov.italic = false;
-            ov.letter_spacing = 1.0;
-            ov.color = s("#ffffff");
-            ov.gradient = false;
-            ov.accent = s("#7cc4ff");
-            ov.outline_width = 0.0;
-            ov.shadow = true;
-            ov.shadow_color = s("#000000");
-            ov.shadow_blur = 16.0;
-            ov.shadow_y = 2.0;
-            ov.glow = false;
-            ov.bg = true;
-            ov.bg_color = s("#000000");
-            ov.bg_opacity = 45.0;
-            ov.bg_radius = 20.0;
-        }
-        _ => {}
-    }
-}
-const PRESETS: &[&str] = &["Классика", "Неон", "Розовый градиент", "Ретро", "Киберпанк", "Минимал"];
 
 // ------------------------------------------------------------------ приложение
 
@@ -232,6 +122,8 @@ struct App {
     tab: Tab,
     tokens: [String; services::COUNT],
     da_setup: bool,
+    presets: presets::Store,
+    style_name: String,
     set_h: u32,
     set_m: u32,
     confirm_reset: bool,
@@ -260,6 +152,8 @@ impl App {
             tab: Tab::Timer,
             tokens: Default::default(),
             da_setup: false,
+            presets: presets::load(),
+            style_name: String::new(),
             set_h: 1,
             set_m: 0,
             confirm_reset: false,
@@ -303,7 +197,8 @@ fn setup_style(ctx: &egui::Context) {
     let mut v = egui::Visuals::dark();
     v.panel_fill = Color32::from_rgb(22, 23, 29);
     v.window_fill = Color32::from_rgb(31, 33, 41);
-    v.extreme_bg_color = Color32::from_rgb(20, 21, 26);
+    // поля ввода чуть светлее фона, чтобы их было видно
+    v.extreme_bg_color = Color32::from_rgb(38, 40, 50);
     v.selection.bg_fill = ACCENT;
     v.widgets.inactive.rounding = 6.0.into();
     v.widgets.hovered.rounding = 6.0.into();
@@ -426,6 +321,7 @@ impl eframe::App for App {
         if c.cfg.app.auto_update && Instant::now() >= self.next_check {
             self.next_check = Instant::now() + Duration::from_secs(6 * 3600);
             update::check(&self.upd, true, ctx.clone());
+            presets::fetch(&self.presets, ctx.clone());
         }
         let upd = self.upd.lock().unwrap().clone();
 
@@ -579,15 +475,21 @@ impl App {
         }
 
         section(ui, "ПРОВЕРКА");
-        ui.horizontal_wrapped(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut self.test_name).desired_width(150.0));
-            ui.add(egui::DragValue::new(&mut self.test_amount).range(0.0..=1_000_000.0).speed(10.0));
+        // все элементы строки одной высоты и по центру
+        ui.horizontal(|ui| {
+            const H: f32 = 30.0;
+            ui.spacing_mut().interact_size.y = H;
+            ui.add_sized(
+                [150.0, H],
+                egui::TextEdit::singleline(&mut self.test_name).hint_text("имя").vertical_align(egui::Align::Center),
+            );
+            ui.add_sized([80.0, H], egui::DragValue::new(&mut self.test_amount).range(0.0..=1_000_000.0).speed(10.0));
             egui::ComboBox::from_id_salt("test_cur").selected_text(self.test_cur.clone()).width(70.0).show_ui(ui, |ui| {
                 for (cur, _) in CURRENCIES {
                     ui.selectable_value(&mut self.test_cur, cur.to_string(), *cur);
                 }
             });
-            if ui.button("Тестовый донат").clicked() {
+            if ui.add_sized([ui.available_width().min(150.0), H], egui::Button::new("Тестовый донат")).clicked() {
                 let (n, a, cur) = (self.test_name.clone(), self.test_amount, self.test_cur.clone());
                 c.handle_donation("Тест", &n, a, &cur, "");
                 self.toast("Тестовый донат добавлен");
@@ -802,15 +704,59 @@ impl App {
         preview(ui, &c.cfg.overlay, &fmt_hms(c.remaining()));
         hint(ui, "Точный шрифт виден только в OBS — здесь цвета, обводка, тень и подложка.");
 
-        let ov = &mut c.cfg.overlay;
         section(ui, "ГОТОВЫЕ СТИЛИ");
+        let list = self.presets.lock().unwrap().clone();
         ui.horizontal_wrapped(|ui| {
-            for p in PRESETS {
-                if ui.button(*p).clicked() {
-                    apply_preset(ov, p);
+            for p in &list {
+                if ui.button(&p.name).clicked() {
+                    presets::apply(&mut c.cfg.overlay, &p.style);
+                    self.toast(&format!("Стиль «{}»", p.name));
                 }
             }
         });
+        hint(ui, "Новые стили приходят сами с GitHub — обновлять программу не нужно.");
+
+        section(ui, "МОИ СТИЛИ");
+        if c.cfg.my_styles.is_empty() {
+            hint(ui, "Настрой вид как нравится и сохрани — стиль останется у тебя в программе.");
+        }
+        let mut remove = None;
+        ui.horizontal_wrapped(|ui| {
+            for (i, p) in c.cfg.my_styles.iter().enumerate() {
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    if ui.button(&p.name).clicked() {
+                        presets::apply(&mut c.cfg.overlay, &p.style);
+                        self.toast(&format!("Стиль «{}»", p.name));
+                    }
+                    if ui.small_button("✕").on_hover_text("Удалить стиль").clicked() {
+                        remove = Some(i);
+                    }
+                });
+                ui.add_space(6.0);
+            }
+        });
+        if let Some(i) = remove {
+            let n = c.cfg.my_styles.remove(i).name;
+            self.toast(&format!("Стиль «{n}» удалён"));
+        }
+        ui.horizontal(|ui| {
+            let r = ui.add(egui::TextEdit::singleline(&mut self.style_name).hint_text("название стиля").desired_width(200.0));
+            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if (ui.button("💾  Сохранить текущий").clicked() || enter) && !self.style_name.trim().is_empty() {
+                let name: String = self.style_name.trim().chars().take(40).collect();
+                let style = presets::capture(&c.cfg.overlay);
+                match c.cfg.my_styles.iter_mut().find(|p| p.name == name) {
+                    Some(p) => p.style = style,
+                    None => c.cfg.my_styles.push(presets::Preset { name: name.clone(), style }),
+                }
+                self.style_name.clear();
+                self.toast(&format!("Стиль «{name}» сохранён"));
+            }
+        });
+        hint(ui, "Свои стили хранятся только на этом компьютере (в config.json) и никуда не отправляются.");
+
+        let ov = &mut c.cfg.overlay;
 
         section(ui, "ШРИФТ");
         egui::Grid::new("font").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
@@ -985,8 +931,8 @@ impl App {
 
         section(ui, "ОБНОВЛЕНИЯ");
         ui.label(format!("Версия программы: {}", update::VERSION));
-        ui.checkbox(&mut c.cfg.app.auto_update, "проверять обновления автоматически");
-        hint(ui, "Новые версии берутся с GitHub. Обновление ставится по кнопке за пару секунд — время таймера и настройки сохраняются.");
+        ui.checkbox(&mut c.cfg.app.auto_update, "проверять обновления программы и стилей автоматически");
+        hint(ui, "Новые версии и готовые стили берутся с GitHub. Обновление ставится по кнопке за пару секунд — время таймера и настройки сохраняются.");
         ui.add_space(4.0);
         let st = self.upd.lock().unwrap().clone();
         ui.horizontal_wrapped(|ui| {

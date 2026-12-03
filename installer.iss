@@ -62,6 +62,7 @@ Filename: "{app}\{#AppExe}"; Description: "Запустить {#AppName}"; Flags
 Type: files; Name: "{app}\DonathonTimer.old.exe"
 Type: files; Name: "{app}\DonathonTimer.new.exe"
 Type: files; Name: "{app}\donathon.log"
+Type: files; Name: "{app}\presets.json"
 
 [Code]
 // Выключить запущенный таймер: сначала вежливо (он сохранит время), потом принудительно
