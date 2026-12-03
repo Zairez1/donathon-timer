@@ -5,6 +5,7 @@
 <title>Donathon Overlay</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link id="gf" rel="stylesheet" href="">
+<link id="gf2" rel="stylesheet" href="">
 <script src="/fonts.js"></script>
 <style>
   :root {
@@ -130,7 +131,8 @@ function applyStyle() {
   root.setProperty('--stroke-c', opt('outline_color', '#000000'));
 
   const f = [];
-  if (opt('shadow', true)) f.push(`drop-shadow(0 ${opt('shadow_y', 4)}px ${opt('shadow_blur', 10) / 2}px ${hexA(opt('shadow_color', '#000'), .85)})`);
+  const shadowF = opt('shadow', true) ? `drop-shadow(0 ${opt('shadow_y', 4)}px ${opt('shadow_blur', 10) / 2}px ${hexA(opt('shadow_color', '#000'), .85)})` : '';
+  if (shadowF) f.push(shadowF);
   if (opt('glow', false)) {
     const g = Number(opt('glow_size', 18)), gc = opt('glow_color', '#ff4d6d');
     f.push(`drop-shadow(0 0 ${g / 2}px ${gc})`, `drop-shadow(0 0 ${g}px ${hexA(gc, .7)})`);
@@ -144,8 +146,58 @@ function applyStyle() {
   $('wrap').classList.toggle('grad', !!opt('gradient', false));
 
   const title = opt('title', '');
-  $('title').textContent = title;
-  $('title').style.display = title ? '' : 'none';
+  const t = $('title');
+  t.textContent = title;
+  t.style.display = title ? '' : 'none';
+  styleTitle(t, shadowF, font);
+}
+
+// свой вид заголовка (выключено — как у таймера)
+let lastTitleFont = null;
+function styleTitle(t, shadowF, timerFont) {
+  t.removeAttribute('style');
+  t.style.display = opt('title', '') ? '' : 'none';
+  const custom = !!opt('title_custom', false);
+  t.classList.toggle('fx', !custom);
+  t.classList.toggle('half', !custom);
+  t.style.textTransform = opt('title_upper', false) ? 'uppercase' : '';
+  if (!custom) { if (lastTitleFont !== '') { lastTitleFont = ''; $('gf2').href = ''; } return; }
+  const font = String(opt('title_font', '') || '').trim() || timerFont;
+  if (font !== lastTitleFont) {
+    lastTitleFont = font;
+    const url = font !== timerFont && window.dtFontUrl && window.dtFontUrl(font);
+    $('gf2').href = url || '';
+  }
+  t.style.fontFamily = `"${font.replace(/"/g, '')}", "Segoe UI", Arial, sans-serif`;
+  t.style.fontWeight = opt('title_weight', 800);
+  t.style.fontStyle = opt('title_italic', false) ? 'italic' : 'normal';
+  t.style.fontSize = `calc(var(--size) * ${Number(opt('title_size', 28)) / 100})`;
+  t.style.letterSpacing = opt('title_letter_spacing', 4) + 'px';
+  t.style.marginBottom = opt('title_gap', 6) + 'px';
+  const c1 = opt('title_color', '#ffd166');
+  t.style.color = c1;
+  if (opt('title_gradient', false)) {
+    t.style.background = `linear-gradient(180deg, ${c1}, ${opt('title_color2', '#ff8fab')})`;
+    t.style.webkitBackgroundClip = 'text'; t.style.backgroundClip = 'text';
+    t.style.webkitTextFillColor = 'transparent';
+  } else {
+    t.style.background = 'none'; t.style.webkitTextFillColor = c1;
+  }
+  const sw = Number(opt('title_outline_width', 2)) || 0, oc = opt('title_outline_color', '#000000');
+  const f = [];
+  if (opt('title_gradient', false)) {
+    // с градиентом обычная обводка ложится поверх букв — рисуем её тенями без размытия
+    if (sw > 0) for (const [x, y] of [[1,0],[-1,0],[0,1],[0,-1]]) f.push(`drop-shadow(${x * sw}px ${y * sw}px 0 ${oc})`);
+  } else {
+    t.style.webkitTextStroke = `${sw * 2}px ${oc}`;
+    t.style.paintOrder = 'stroke fill';
+  }
+  if (shadowF) f.push(shadowF);
+  if (opt('title_glow', false)) {
+    const g = Number(opt('title_glow_size', 12)), gc = opt('title_glow_color', '#ffd166');
+    f.push(`drop-shadow(0 0 ${g / 2}px ${gc})`, `drop-shadow(0 0 ${g}px ${hexA(gc, .7)})`);
+  }
+  t.style.filter = f.length ? f.join(' ') : 'none';
 }
 
 async function poll() {

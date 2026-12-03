@@ -1,8 +1,8 @@
 [package]
 name = "donathon-timer"
-version = "2.5.0"
+version = "2.6.0"
 edition = "2021"
-description = "Таймер донатона для OBS: DonatePay + Donatello"
+description = "РўР°Р№РјРµСЂ РґРѕРЅР°С‚РѕРЅР° РґР»СЏ OBS: DonatePay + Donatello"
 
 [[bin]]
 name = "DonathonTimer"

@@ -1255,11 +1255,92 @@ impl App {
             ui.end_row();
         });
 
+        section(ui, "ЗАГОЛОВОК");
+        egui::Grid::new("title").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
+            ui.label("Заголовок над таймером");
+            ui.add(egui::TextEdit::singleline(&mut ov.title).hint_text("например: 80₽ = +1 минута"));
+            ui.end_row();
+            ui.label("");
+            ui.checkbox(&mut ov.title_custom, "свой вид заголовка (иначе — как у таймера)");
+            ui.end_row();
+            ui.label("");
+            ui.checkbox(&mut ov.title_upper, "ЗАГЛАВНЫМИ БУКВАМИ");
+            ui.end_row();
+            if ov.title_custom {
+                ui.label("Шрифт");
+                ui.horizontal(|ui| {
+                    let same = ov.title_font.trim().is_empty();
+                    let custom = !same && !FONTS.contains(&ov.title_font.as_str());
+                    let shown = if same { "Как у таймера".to_string() } else if custom { "Свой шрифт…".to_string() } else { ov.title_font.clone() };
+                    egui::ComboBox::from_id_salt("title_font").selected_text(shown).width(170.0).show_ui(ui, |ui| {
+                        if ui.selectable_label(same, "Как у таймера").clicked() {
+                            ov.title_font.clear();
+                        }
+                        for f in FONTS {
+                            if ui.selectable_label(ov.title_font == *f, *f).clicked() {
+                                ov.title_font = f.to_string();
+                            }
+                        }
+                        ui.separator();
+                        if ui.selectable_label(custom, "Свой шрифт из Windows…").clicked() && !custom {
+                            ov.title_font = "Impact".into();
+                        }
+                    });
+                    if custom {
+                        ui.add(egui::TextEdit::singleline(&mut ov.title_font).desired_width(130.0).hint_text("напр. Impact"));
+                    }
+                });
+                ui.end_row();
+
+                ui.label("Толщина");
+                egui::ComboBox::from_id_salt("title_weight").selected_text(format!("{}", ov.title_weight)).show_ui(ui, |ui| {
+                    for (w, n) in [(400.0, "Обычный"), (500.0, "Средний"), (700.0, "Жирный"), (800.0, "Очень жирный"), (900.0, "Максимальный")] {
+                        ui.selectable_value(&mut ov.title_weight, w, format!("{n} ({w})"));
+                    }
+                });
+                ui.end_row();
+
+                ui.label("Размер");
+                ui.add(egui::Slider::new(&mut ov.title_size, 10.0..=100.0).suffix(" % от таймера").integer());
+                ui.end_row();
+                ui.label("Между буквами");
+                ui.add(egui::Slider::new(&mut ov.title_letter_spacing, -5.0..=30.0).suffix(" px").integer());
+                ui.end_row();
+                ui.label("Отступ до таймера");
+                ui.add(egui::Slider::new(&mut ov.title_gap, -30.0..=60.0).suffix(" px").integer());
+                ui.end_row();
+                ui.label("");
+                ui.checkbox(&mut ov.title_italic, "курсив");
+                ui.end_row();
+
+                ui.label("Цвет");
+                color_edit(ui, &mut ov.title_color);
+                ui.end_row();
+                ui.checkbox(&mut ov.title_gradient, "градиент до");
+                color_edit(ui, &mut ov.title_color2);
+                ui.end_row();
+
+                ui.label("Обводка (0 = нет)");
+                ui.add(egui::Slider::new(&mut ov.title_outline_width, 0.0..=10.0).suffix(" px").integer());
+                ui.end_row();
+                ui.label("Цвет обводки");
+                color_edit(ui, &mut ov.title_outline_color);
+                ui.end_row();
+
+                ui.checkbox(&mut ov.title_glow, "свечение");
+                color_edit(ui, &mut ov.title_glow_color);
+                ui.end_row();
+                ui.label("Сила свечения");
+                ui.add(egui::Slider::new(&mut ov.title_glow_size, 2.0..=40.0).integer());
+                ui.end_row();
+            }
+        });
+        if ov.title_custom {
+            hint(ui, "Тень берётся из раздела «Тень» таймера.");
+        }
+
         section(ui, "ТЕКСТЫ");
         egui::Grid::new("texts").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
-            ui.label("Заголовок над таймером");
-            ui.add(egui::TextEdit::singleline(&mut ov.title).hint_text("например: ДОНАТОН"));
-            ui.end_row();
             ui.label("Когда время вышло");
             ui.text_edit_singleline(&mut ov.end_text);
             ui.end_row();
@@ -1565,7 +1646,8 @@ impl App {
 
 /// Примерный вид таймера: цвет, обводка, тень, свечение, подложка.
 fn preview(ui: &mut egui::Ui, ov: &Overlay, text: &str) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 120.0), egui::Sense::hover());
+    let has_title = !ov.title.is_empty();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), if has_title { 150.0 } else { 120.0 }), egui::Sense::hover());
     let p = ui.painter_at(rect);
     // клетчатый фон «прозрачности»
     let cell = 12.0;
@@ -1581,7 +1663,7 @@ fn preview(ui: &mut egui::Ui, ov: &Overlay, text: &str) {
     }
     let size = (ov.font_size as f32 * 0.5).clamp(24.0, 64.0);
     let font = FontId::new(size, FontFamily::Name("bold".into()));
-    let center = rect.center();
+    let center = rect.center() + Vec2::new(0.0, if has_title { 15.0 } else { 0.0 });
     let galley = p.layout_no_wrap(text.to_string(), font.clone(), Color32::WHITE);
     let w = galley.size().x;
     if ov.bg {
@@ -1624,7 +1706,38 @@ fn preview(ui: &mut egui::Ui, ov: &Overlay, text: &str) {
         ui.painter_at(clip).text(center, Align2::CENTER_CENTER, text, font.clone(), color(&ov.color2).gamma_multiply(0.85));
     }
     if !ov.title.is_empty() {
-        p.text(center - Vec2::new(0.0, size * 0.85), Align2::CENTER_CENTER, &ov.title, FontId::new(size * 0.3, FontFamily::Name("bold".into())), color(&ov.color));
+        let title = if ov.title_upper { ov.title.to_uppercase() } else { ov.title.clone() };
+        let (ts, col, col2, grad, ow, oc) = if ov.title_custom {
+            ((ov.title_size as f32 / 100.0).clamp(0.1, 1.0), &ov.title_color, &ov.title_color2, ov.title_gradient, ov.title_outline_width, &ov.title_outline_color)
+        } else {
+            (0.3, &ov.color, &ov.color2, ov.gradient, ov.outline_width / 2.0, &ov.outline_color)
+        };
+        let tfont = FontId::new((size * ts).max(9.0), FontFamily::Name("bold".into()));
+        let gap = if ov.title_custom { ov.title_gap as f32 * 0.3 } else { 0.0 };
+        let tpos = center - Vec2::new(0.0, size * 0.55 + tfont.size * 0.6 + gap);
+        let tdraw = |offset: Vec2, c: Color32| {
+            p.text(tpos + offset, Align2::CENTER_CENTER, &title, tfont.clone(), c);
+        };
+        if ov.title_custom && ov.title_glow {
+            let [r, g, b] = hex_rgb(&ov.title_glow_color);
+            let gs = (ov.title_glow_size as f32 * 0.2).max(1.5);
+            for k in 0..12 {
+                let a = k as f32 / 12.0 * std::f32::consts::TAU;
+                tdraw(Vec2::new(a.cos(), a.sin()) * gs, Color32::from_rgba_unmultiplied(r, g, b, 45));
+            }
+        }
+        if ow > 0.0 {
+            let w = (ow as f32 * 0.5).max(0.8);
+            for k in 0..12 {
+                let a = k as f32 / 12.0 * std::f32::consts::TAU;
+                tdraw(Vec2::new(a.cos(), a.sin()) * w, color(oc));
+            }
+        }
+        tdraw(Vec2::ZERO, color(col));
+        if grad {
+            let clip = egui::Rect::from_min_max(egui::pos2(rect.min.x, tpos.y), egui::pos2(rect.max.x, tpos.y + tfont.size));
+            ui.painter_at(clip).text(tpos, Align2::CENTER_CENTER, &title, tfont.clone(), color(col2).gamma_multiply(0.85));
+        }
     }
     p.rect_stroke(rect, 8.0, Stroke::new(1.0_f32, Color32::from_rgb(45, 48, 59)));
 }

@@ -109,6 +109,26 @@ pub struct Overlay {
     pub show_popups: bool,
     pub title: String,
     pub end_text: String,
+    /// свой вид заголовка; выключено — заголовок выглядит как таймер
+    pub title_custom: bool,
+    /// пусто = шрифт таймера
+    pub title_font: String,
+    pub title_weight: f64,
+    /// размер в % от размера таймера
+    pub title_size: f64,
+    pub title_letter_spacing: f64,
+    pub title_italic: bool,
+    pub title_upper: bool,
+    pub title_color: String,
+    pub title_gradient: bool,
+    pub title_color2: String,
+    pub title_outline_width: f64,
+    pub title_outline_color: String,
+    pub title_glow: bool,
+    pub title_glow_color: String,
+    pub title_glow_size: f64,
+    /// отступ до таймера, px
+    pub title_gap: f64,
 }
 impl Default for Overlay {
     fn default() -> Self {
@@ -139,6 +159,22 @@ impl Default for Overlay {
             show_popups: true,
             title: String::new(),
             end_text: "СТРИМ ОКОНЧЕН".into(),
+            title_custom: false,
+            title_font: String::new(),
+            title_weight: 800.0,
+            title_size: 28.0,
+            title_letter_spacing: 4.0,
+            title_italic: false,
+            title_upper: false,
+            title_color: "#ffd166".into(),
+            title_gradient: false,
+            title_color2: "#ff8fab".into(),
+            title_outline_width: 2.0,
+            title_outline_color: "#000000".into(),
+            title_glow: false,
+            title_glow_color: "#ffd166".into(),
+            title_glow_size: 12.0,
+            title_gap: 6.0,
         }
     }
 }
