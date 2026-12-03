@@ -80,7 +80,22 @@ pub const SERVICES: [SvcInfo; COUNT] = [
     },
 ];
 
+pub const TWITCH: SvcInfo = SvcInfo {
+    key: "twitch",
+    name: "Twitch",
+    badge: "TW",
+    color: [145, 70, 255],
+    badge_text: [255, 255, 255],
+    site: "https://www.twitch.tv",
+    interval: 0.0,
+    token_label: "",
+    help: "",
+};
+
 /// Найти сервис по названию из списка донатов (для значка)
 pub fn by_name(name: &str) -> Option<&'static SvcInfo> {
+    if name == TWITCH.name {
+        return Some(&TWITCH);
+    }
     SERVICES.iter().find(|s| s.name == name || s.key == name.to_lowercase())
 }

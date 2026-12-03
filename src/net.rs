@@ -19,6 +19,32 @@ pub fn set_show_hook(f: Box<dyn Fn() + Send + Sync>) {
     let _ = SHOW_HOOK.set(f);
 }
 
+/// Значение параметра из строки запроса (с раскодированием %XX и +)
+pub fn qparam(query: &str, key: &str) -> Option<String> {
+    let v = query.split('&').find_map(|kv| kv.strip_prefix(key).and_then(|r| r.strip_prefix('=')))?;
+    let b = v.as_bytes();
+    let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'%' if i + 2 < b.len() && hex(b[i + 1]).is_some() && hex(b[i + 2]).is_some() => {
+                out.push(hex(b[i + 1]).unwrap() * 16 + hex(b[i + 2]).unwrap());
+                i += 3;
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    Some(String::from_utf8_lossy(&out).into_owned())
+}
+
 // ------------------------------------------------------------------ сервер для OBS
 
 pub fn start_server(core: Shared, port: u16) -> Result<(), String> {
@@ -64,6 +90,11 @@ fn handle(core: &Shared, req: tiny_http::Request) {
                 })
             };
             respond(req, 200, "application/json; charset=utf-8", body.to_string())
+        }
+        "/twitch" => respond(req, 200, "text/html; charset=utf-8", crate::twitch::callback_page()),
+        "/api/twitch_token" => {
+            let body = crate::twitch::token_callback(core, query);
+            respond(req, 200, "text/html; charset=utf-8", body)
         }
         "/da" => {
             let body = da_callback(core, query);

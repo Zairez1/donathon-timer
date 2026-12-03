@@ -179,7 +179,7 @@ function nextPop() {
   if (opt('show_popups', true) === false) { setTimeout(nextPop, 600); return; }
   const p = document.createElement('div');
   p.className = 'pop fx half';
-  const amt = `${Number(e.amount).toLocaleString('ru-RU', {maximumFractionDigits: 2})} ${sym[e.currency] || e.currency}`;
+  const amt = e.label ? e.label : `${Number(e.amount).toLocaleString('ru-RU', {maximumFractionDigits: 2})} ${sym[e.currency] || e.currency}`;
   p.innerHTML = `<b>${e.seconds > 0 ? fmtAdd(e.seconds) : ''}</b>${esc(e.name)} · ${esc(amt)}`;
   $('pops').appendChild(p);
   const dur = queue.length ? 2200 : 4000;

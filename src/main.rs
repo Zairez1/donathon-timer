@@ -8,6 +8,7 @@ mod core;
 mod net;
 mod presets;
 mod services;
+mod twitch;
 mod update;
 mod win;
 
@@ -110,6 +111,7 @@ fn show_main(ctx: &egui::Context) {
 enum Tab {
     Timer,
     Services,
+    Twitch,
     Rules,
     Look,
     Donations,
@@ -122,6 +124,7 @@ struct App {
     tab: Tab,
     tokens: [String; services::COUNT],
     da_setup: bool,
+    tw_setup: bool,
     presets: presets::Store,
     style_name: String,
     set_h: u32,
@@ -152,6 +155,7 @@ impl App {
             tab: Tab::Timer,
             tokens: Default::default(),
             da_setup: false,
+            tw_setup: false,
             presets: presets::load(),
             style_name: String::new(),
             set_h: 1,
@@ -272,6 +276,28 @@ fn badge(ui: &mut egui::Ui, info: &services::SvcInfo, size: f32) {
     p.text(rect.center(), Align2::CENTER_CENTER, info.badge, FontId::new(fs, FontFamily::Name("bold".into())), Color32::from_rgb(tr, tg, tb));
 }
 
+/// Карточка правила Twitch: галочка, секунды, «проверить». Возвращает true, если нажали «проверить».
+fn tw_row(ui: &mut egui::Ui, r: &mut core::TwRule, title: &str, unit: &str, sub: &str, extra: impl FnOnce(&mut egui::Ui)) -> bool {
+    let mut test = false;
+    egui::Frame::group(ui.style()).rounding(8.0).inner_margin(8.0).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.spacing_mut().interact_size.y = 26.0;
+            ui.checkbox(&mut r.on, RichText::new(title).strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                test = ui.button("проверить").clicked();
+                ui.add_sized([90.0, 26.0], egui::DragValue::new(&mut r.seconds).range(0.0..=86_400.0).speed(1.0).suffix(unit));
+            });
+        });
+        if !sub.is_empty() {
+            hint(ui, sub);
+        }
+        extra(ui);
+    });
+    ui.add_space(4.0);
+    test
+}
+
 fn section(ui: &mut egui::Ui, title: &str) {
     ui.add_space(10.0);
     ui.label(RichText::new(title).size(13.0).color(MUTED).strong());
@@ -374,6 +400,7 @@ impl eframe::App for App {
                 for (t, name) in [
                     (Tab::Timer, "Таймер"),
                     (Tab::Services, "Сервисы"),
+                    (Tab::Twitch, "Twitch"),
                     (Tab::Rules, "Правила"),
                     (Tab::Look, "Вид в OBS"),
                     (Tab::Donations, "Донаты"),
@@ -400,6 +427,7 @@ impl eframe::App for App {
             egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| match self.tab {
                 Tab::Timer => self.ui_timer(ui, &mut c),
                 Tab::Services => self.ui_services(ui, &mut c),
+                Tab::Twitch => self.ui_twitch(ui, &mut c),
                 Tab::Rules => self.ui_rules(ui, &mut c),
                 Tab::Look => self.ui_look(ui, &mut c),
                 Tab::Donations => self.ui_donations(ui, &mut c),
@@ -657,6 +685,180 @@ impl App {
         });
         poke
     }
+    fn ui_twitch(&mut self, ui: &mut egui::Ui, c: &mut Core) {
+        use crate::core::TwEvent;
+        let mut test: Option<TwEvent> = None;
+
+        // --- подключение к каналу
+        ui.add_space(6.0);
+        egui::Frame::group(ui.style()).rounding(10.0).inner_margin(10.0).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                badge(ui, &services::TWITCH, 34.0);
+                ui.label(RichText::new("Twitch").size(17.0).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.checkbox(&mut c.cfg.twitch.enabled, "включён");
+                });
+            });
+            ui.horizontal(|ui| {
+                ui.label("Канал");
+                ui.add(
+                    egui::TextEdit::singleline(&mut c.cfg.twitch.channel)
+                        .hint_text("логин канала или ссылка twitch.tv/…")
+                        .desired_width(ui.available_width()),
+                );
+            });
+            let st = c.tw_status[0].clone();
+            let t = &c.cfg.twitch;
+            let (col, text) = if !t.enabled {
+                (MUTED, "выключен".to_string())
+            } else if t.channel.trim().is_empty() {
+                (WARN, "впиши логин канала".to_string())
+            } else {
+                match st.ok {
+                    Some(true) => (OK, format!("чат канала подключён (#{})", st.detail)),
+                    Some(false) => (ERR, format!("ошибка: {}", st.error)),
+                    None => (MUTED, "подключаюсь к чату…".to_string()),
+                }
+            };
+            ui.label(RichText::new(format!("● {text}")).color(col));
+            hint(ui, "Подписки, подарки, Prime, рейды и биты читаются из чата канала — входить не нужно, достаточно логина канала.");
+        });
+
+        let logged = !c.cfg.twitch.token.trim().is_empty();
+        let t = &mut c.cfg.twitch;
+
+        section(ui, "ПОДПИСКИ");
+        if tw_row(ui, &mut t.sub_paid, "Платные подписки", " сек", "за подписку (новую и продление)", |_| {}) {
+            test = Some(TwEvent::PaidSub { tier: "1000".into(), months: 1 });
+        }
+        if tw_row(ui, &mut t.sub_gift, "Подарочные подписки", " сек", "за каждую подаренную подписку", |_| {}) {
+            test = Some(TwEvent::Gift { to: "Счастливчик".into() });
+        }
+        if tw_row(ui, &mut t.gift_upgrade, "Продление подарочной подписки", " сек", "зритель сам продлил подаренную ему подписку", |_| {}) {
+            test = Some(TwEvent::GiftUpgrade);
+        }
+        if tw_row(ui, &mut t.sub_prime, "Подписки Prime", " сек", "за подписку Prime Gaming", |_| {}) {
+            test = Some(TwEvent::Prime { months: 1 });
+        }
+        let login_note = if logged { "" } else { " · нужен вход через Twitch (внизу)" };
+        if tw_row(ui, &mut t.follow, "Бесплатные подписчики (фолловеры)", " сек", &format!("за каждого нового фолловера{login_note}"), |_| {}) {
+            test = Some(TwEvent::Follow);
+        }
+
+        section(ui, "РЕЙДЫ");
+        let raid_min = &mut t.raid_min;
+        let raid_s = t.raid.seconds;
+        if tw_row(ui, &mut t.raid, "Продлевать за рейды", " сек", "за каждого зрителя рейда", |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Минимум зрителей в рейде");
+                ui.add(egui::DragValue::new(raid_min).range(0.0..=100_000.0).speed(1.0).suffix(" зрит."));
+            });
+            hint(ui, &format!("Рейд на {} зрителей продлит стрим на {}", *raid_min as u64, fmt_add((raid_s * *raid_min).round() as i64)));
+        }) {
+            test = Some(TwEvent::Raid { viewers: (t.raid_min as u64).max(10) });
+        }
+
+        section(ui, "БИТЫ");
+        let bits_per = &mut t.bits_per;
+        if tw_row(ui, &mut t.bits, "Продлевать за биты", " сек", "", |ui| {
+            ui.horizontal(|ui| {
+                ui.label("за каждые");
+                ui.add(egui::DragValue::new(bits_per).range(1.0..=100_000.0).speed(1.0).suffix(" битов"));
+                hint(ui, "(считается пропорционально)");
+            });
+        }) {
+            test = Some(TwEvent::Bits { bits: t.bits_per.max(1.0) as u64 });
+        }
+
+        section(ui, "БАЛЛЫ КАНАЛА");
+        let reward = &mut t.points_reward;
+        if tw_row(ui, &mut t.points, "Продлевать за награду за баллы", " сек", &format!("за каждую активацию награды{login_note}"), |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Награда");
+                ui.add(egui::TextEdit::singleline(reward).hint_text("название (пусто = любая награда)").desired_width(ui.available_width()));
+            });
+        }) {
+            let r = if t.points_reward.trim().is_empty() { "Продлить стрим".to_string() } else { t.points_reward.clone() };
+            test = Some(TwEvent::Points { reward: r, cost: 1000 });
+        }
+
+        // --- вход (нужен только для фолловеров и баллов)
+        section(ui, "ВХОД ЧЕРЕЗ TWITCH (ДЛЯ ФОЛЛОВЕРОВ И БАЛЛОВ)");
+        egui::Frame::group(ui.style()).rounding(10.0).inner_margin(10.0).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let redirect = twitch::redirect(self.port);
+            if !logged || self.tw_setup {
+                hint(ui, "1. Открой dev.twitch.tv/console → «Register Your Application».");
+                ui.horizontal_wrapped(|ui| {
+                    hint(ui, "2. Название любое, категория любая, в «OAuth Redirect URLs» вставь:");
+                    ui.label(RichText::new(&redirect).monospace().color(Color32::WHITE));
+                    if ui.small_button("копировать").clicked() {
+                        win::copy_to_clipboard(&redirect);
+                        self.toast("Скопировано");
+                    }
+                });
+                if ui.small_button("Открыть консоль разработчика Twitch").clicked() {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab("https://dev.twitch.tv/console/apps/create"));
+                }
+                hint(ui, "3. Скопируй сюда «Client ID» приложения и нажми «Войти». Входи аккаунтом своего канала.");
+                ui.horizontal(|ui| {
+                    ui.label("Client ID");
+                    ui.add(egui::TextEdit::singleline(&mut c.cfg.twitch.client_id).desired_width(ui.available_width()));
+                });
+            }
+            let ready = !c.cfg.twitch.client_id.trim().is_empty();
+            ui.horizontal_wrapped(|ui| {
+                let label = if logged { "Войти заново" } else { "Войти через Twitch" };
+                if ui.add_enabled(ready, egui::Button::new(RichText::new(label).strong())).clicked() {
+                    let state = format!("{:x}{:x}", now().to_bits(), std::process::id());
+                    c.tw_state = state.clone();
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(twitch::auth_url(&c.cfg.twitch.client_id, self.port, &state)));
+                    self.tw_setup = false;
+                    self.toast("Открыл браузер — разреши доступ");
+                }
+                if logged {
+                    if ui.small_button(if self.tw_setup { "скрыть настройки" } else { "настройки приложения" }).clicked() {
+                        self.tw_setup = !self.tw_setup;
+                    }
+                    if ui.small_button("Выйти").clicked() {
+                        let t = &mut c.cfg.twitch;
+                        t.token.clear();
+                        t.token_login.clear();
+                        t.token_expires = 0.0;
+                        c.tw_poke = true;
+                    }
+                }
+            });
+            let st = c.tw_status[1].clone();
+            let t = &c.cfg.twitch;
+            let (col, text) = if !logged {
+                (MUTED, "не выполнен — фолловеры и баллы не считаются".to_string())
+            } else if !t.follow.on && !t.points.on {
+                (MUTED, format!("вход: {} · включи фолловеров или баллы выше", t.token_login))
+            } else if !t.enabled {
+                (MUTED, "Twitch выключен".to_string())
+            } else {
+                match st.ok {
+                    Some(true) => (OK, format!("фолловеры и баллы подключены ({})", st.detail)),
+                    Some(false) => (ERR, format!("ошибка: {}", st.error)),
+                    None => (MUTED, "подключаюсь…".to_string()),
+                }
+            };
+            ui.label(RichText::new(format!("● {text}")).color(col));
+            if logged && t.token_expires > 0.0 && t.token_expires - now() < 7.0 * 86400.0 {
+                hint(ui, "Вход скоро истечёт (Twitch даёт его примерно на 2 месяца) — нажми «Войти заново».");
+            }
+        });
+
+        if let Some(ev) = test {
+            c.handle_twitch(&ev, "Тестовый зритель", true);
+            self.toast("Тест: время добавлено");
+        }
+        ui.add_space(6.0);
+        hint(ui, "«проверить» добавляет время по правилу (даже выключенному) и показывает анимацию в OBS. Множитель со вкладки «Правила» действует и здесь.");
+    }
+
     fn ui_rules(&mut self, ui: &mut egui::Ui, c: &mut Core) {
         section(ui, "СКОЛЬКО ВРЕМЕНИ ЗА ДОНАТ");
         egui::Grid::new("rates").num_columns(5).spacing([8.0, 8.0]).show(ui, |ui| {
@@ -894,7 +1096,11 @@ impl App {
                 }
                 ui.label(RichText::new(fmt_add(e.seconds)).color(ACCENT).strong());
                 ui.label(RichText::new(&e.name).strong());
-                ui.label(format!("· {} {}", (e.amount * 100.0).round() / 100.0, sym(&e.currency)));
+                if e.label.is_empty() {
+                    ui.label(format!("· {} {}", (e.amount * 100.0).round() / 100.0, sym(&e.currency)));
+                } else {
+                    ui.label(format!("· {}", e.label));
+                }
                 ui.label(RichText::new(format!("{} · {}", e.source, ago(e.ts))).color(MUTED).size(12.5));
             });
             if !e.message.is_empty() {
@@ -1103,6 +1309,7 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
     net::start_pollers(core.clone());
+    twitch::start(core.clone());
     core::log("Donathon Timer запущен");
 
     let (show_tb, icon) = {

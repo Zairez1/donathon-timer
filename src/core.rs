@@ -159,6 +159,79 @@ pub struct Config {
     pub overlay: Overlay,
     /// свои стили — хранятся только у этого пользователя
     pub my_styles: Vec<crate::presets::Preset>,
+    pub twitch: Twitch,
+}
+
+// ------------------------------------------------------------------ Twitch
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Default)]
+#[serde(default)]
+pub struct TwRule {
+    pub on: bool,
+    pub seconds: f64,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+#[serde(default)]
+pub struct Twitch {
+    pub enabled: bool,
+    /// логин канала (как в ссылке twitch.tv/логин)
+    pub channel: String,
+    /// своё приложение Twitch и вход (нужно для фолловеров и баллов)
+    pub client_id: String,
+    pub token: String,
+    pub token_login: String,
+    pub token_expires: f64,
+    pub sub_paid: TwRule,
+    pub follow: TwRule,
+    pub sub_gift: TwRule,
+    pub gift_upgrade: TwRule,
+    pub sub_prime: TwRule,
+    /// рейд: секунд за зрителя
+    pub raid: TwRule,
+    pub raid_min: f64,
+    /// биты: `seconds` за каждые `bits_per`
+    pub bits: TwRule,
+    pub bits_per: f64,
+    /// баллы канала: `seconds` за активацию награды (пусто = любая награда)
+    pub points: TwRule,
+    pub points_reward: String,
+}
+impl Default for Twitch {
+    fn default() -> Self {
+        let r = |s| TwRule { on: false, seconds: s };
+        Twitch {
+            enabled: false,
+            channel: String::new(),
+            client_id: String::new(),
+            token: String::new(),
+            token_login: String::new(),
+            token_expires: 0.0,
+            sub_paid: r(300.0),
+            follow: r(10.0),
+            sub_gift: r(300.0),
+            gift_upgrade: r(120.0),
+            sub_prime: r(300.0),
+            raid: r(5.0),
+            raid_min: 5.0,
+            bits: r(60.0),
+            bits_per: 100.0,
+            points: r(30.0),
+            points_reward: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TwEvent {
+    PaidSub { tier: String, months: u32 },
+    Prime { months: u32 },
+    Gift { to: String },
+    GiftUpgrade,
+    Follow,
+    Raid { viewers: u64 },
+    Bits { bits: u64 },
+    Points { reward: String, cost: u64 },
 }
 impl Default for Config {
     fn default() -> Self {
@@ -179,6 +252,7 @@ impl Default for Config {
             app: AppOpts::default(),
             overlay: Overlay::default(),
             my_styles: vec![],
+            twitch: Twitch::default(),
         }
     }
 }
@@ -226,6 +300,9 @@ pub struct Event {
     pub amount: f64,
     pub currency: String,
     pub message: String,
+    /// подпись вместо суммы (для событий Twitch: «подписка», «рейд 25 зрителей»…)
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub label: String,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -286,6 +363,10 @@ pub struct Core {
     pub poke: [bool; SVC_COUNT],
     /// защита входа через DonationAlerts (параметр state)
     pub da_state: String,
+    /// Twitch: 0 = чат (сабки, рейды, биты), 1 = EventSub (фолловеры, баллы)
+    pub tw_status: [SvcStatus; 2],
+    pub tw_poke: bool,
+    pub tw_state: String,
 }
 
 fn read_json<T: DeserializeOwned + Default>(name: &str) -> T {
@@ -315,7 +396,74 @@ impl Core {
     }
 
     pub fn new(cfg: Config, st: State) -> Self {
-        Core { cfg, st, status: Default::default(), poke: [false; SVC_COUNT], da_state: String::new() }
+        Core {
+            cfg,
+            st,
+            status: Default::default(),
+            poke: [false; SVC_COUNT],
+            da_state: String::new(),
+            tw_status: Default::default(),
+            tw_poke: false,
+            tw_state: String::new(),
+        }
+    }
+
+    /// Сколько секунд даёт событие Twitch и как его подписать. None — правило выключено.
+    pub fn twitch_seconds(&self, ev: &TwEvent, force: bool) -> Option<(f64, String)> {
+        let t = &self.cfg.twitch;
+        let pick = |r: &TwRule| (r.on || force).then_some(r.seconds.max(0.0));
+        let months = |m: u32| if m > 1 { format!(", {m} мес.") } else { String::new() };
+        let (secs, label) = match ev {
+            TwEvent::PaidSub { tier, months: m } => {
+                let lvl = match tier.as_str() {
+                    "2000" => " Tier 2",
+                    "3000" => " Tier 3",
+                    _ => "",
+                };
+                (pick(&t.sub_paid)?, format!("подписка{lvl}{}", months(*m)))
+            }
+            TwEvent::Prime { months: m } => (pick(&t.sub_prime)?, format!("Prime-подписка{}", months(*m))),
+            TwEvent::Gift { to } => (
+                pick(&t.sub_gift)?,
+                if to.is_empty() { "подарил подписку".to_string() } else { format!("подарил подписку → {to}") },
+            ),
+            TwEvent::GiftUpgrade => (pick(&t.gift_upgrade)?, "продлил подарочную подписку".to_string()),
+            TwEvent::Follow => (pick(&t.follow)?, "фоллоу".to_string()),
+            TwEvent::Raid { viewers } => {
+                let s = pick(&t.raid)?;
+                if (*viewers as f64) < t.raid_min && !force {
+                    return None;
+                }
+                (s * *viewers as f64, format!("рейд, {viewers} зрит."))
+            }
+            TwEvent::Bits { bits } => {
+                let s = pick(&t.bits)?;
+                let per = if t.bits_per > 0.0 { t.bits_per } else { 100.0 };
+                (s * *bits as f64 / per, format!("{bits} битов"))
+            }
+            TwEvent::Points { reward, cost } => {
+                let s = pick(&t.points)?;
+                let want = t.points_reward.trim().to_lowercase();
+                if !force && !want.is_empty() && reward.trim().to_lowercase() != want {
+                    return None;
+                }
+                (s, format!("баллы: {reward} ({cost})"))
+            }
+        };
+        let mult = if self.cfg.multiplier > 0.0 { self.cfg.multiplier } else { 1.0 };
+        Some((secs * mult, label))
+    }
+
+    /// Событие Twitch → время в таймер. `force` — для кнопки «проверить» (даже если правило выключено).
+    pub fn handle_twitch(&mut self, ev: &TwEvent, name: &str, force: bool) -> bool {
+        let Some((secs, label)) = self.twitch_seconds(ev, force) else { return false };
+        let name = if name.trim().is_empty() { "Аноним" } else { name.trim() };
+        let added = self.add_time(
+            secs,
+            Some(Event { source: "Twitch".into(), name: name.into(), label: label.clone(), ..Default::default() }),
+        );
+        log(&format!("[Twitch] {name}: {label} -> +{added:.0} сек"));
+        true
     }
 
     /// Засчитать новые донаты сервиса. `items` — (id, имя, сумма, валюта, сообщение), сначала новые.
@@ -462,6 +610,37 @@ mod tests {
 
     fn core() -> Core {
         Core::new(Config::default(), State::default())
+    }
+
+    #[test]
+    fn twitch_rules() {
+        let mut c = core();
+        c.st.remaining = 0.0;
+        // выключено — ничего не добавляет
+        assert!(!c.handle_twitch(&TwEvent::PaidSub { tier: "1000".into(), months: 1 }, "a", false));
+        c.cfg.twitch.sub_paid = TwRule { on: true, seconds: 300.0 };
+        assert!(c.handle_twitch(&TwEvent::PaidSub { tier: "1000".into(), months: 1 }, "a", false));
+        assert_eq!(c.remaining().round(), 300.0);
+        assert_eq!(c.st.log[0].source, "Twitch");
+        // рейд: секунды за зрителя и минимум
+        c.cfg.twitch.raid = TwRule { on: true, seconds: 5.0 };
+        c.cfg.twitch.raid_min = 10.0;
+        assert!(c.twitch_seconds(&TwEvent::Raid { viewers: 3 }, false).is_none());
+        assert_eq!(c.twitch_seconds(&TwEvent::Raid { viewers: 20 }, false).unwrap().0, 100.0);
+        // биты пропорционально
+        c.cfg.twitch.bits = TwRule { on: true, seconds: 60.0 };
+        c.cfg.twitch.bits_per = 100.0;
+        assert_eq!(c.twitch_seconds(&TwEvent::Bits { bits: 250 }, false).unwrap().0, 150.0);
+        // баллы: только нужная награда
+        c.cfg.twitch.points = TwRule { on: true, seconds: 30.0 };
+        c.cfg.twitch.points_reward = "Продлить стрим".into();
+        assert!(c.twitch_seconds(&TwEvent::Points { reward: "Другое".into(), cost: 100 }, false).is_none());
+        assert!(c.twitch_seconds(&TwEvent::Points { reward: "продлить стрим".into(), cost: 100 }, false).is_some());
+        // кнопка «проверить» работает даже при выключенном правиле
+        assert!(c.twitch_seconds(&TwEvent::Follow, true).is_some());
+        // множитель
+        c.cfg.multiplier = 2.0;
+        assert_eq!(c.twitch_seconds(&TwEvent::PaidSub { tier: "1000".into(), months: 1 }, false).unwrap().0, 600.0);
     }
 
     #[test]
