@@ -8,6 +8,7 @@ mod core;
 mod net;
 mod presets;
 mod services;
+mod stats;
 mod twitch;
 mod update;
 mod win;
@@ -115,6 +116,7 @@ enum Tab {
     Rules,
     Look,
     Donations,
+    Stats,
     Program,
 }
 
@@ -131,6 +133,7 @@ struct App {
     set_m: u32,
     confirm_reset: bool,
     confirm_quit: bool,
+    confirm_stats: bool,
     test_name: String,
     test_amount: f64,
     test_cur: String,
@@ -162,6 +165,7 @@ impl App {
             set_m: 0,
             confirm_reset: false,
             confirm_quit: false,
+            confirm_stats: false,
             test_name: "Тестовый зритель".into(),
             test_amount: 100.0,
             test_cur: "RUB".into(),
@@ -274,6 +278,75 @@ fn badge(ui: &mut egui::Ui, info: &services::SvcInfo, size: f32) {
     let [tr, tg, tb] = info.badge_text;
     let fs = if info.badge.len() > 2 { size * 0.36 } else if info.badge.len() == 2 { size * 0.42 } else { size * 0.55 };
     p.text(rect.center(), Align2::CENTER_CENTER, info.badge, FontId::new(fs, FontFamily::Name("bold".into())), Color32::from_rgb(tr, tg, tb));
+}
+
+/// 1234567.5 -> "1 234 567,5"
+fn fmt_money(v: f64) -> String {
+    let neg = v < 0.0;
+    let cents = (v.abs() * 100.0).round() as u64;
+    let (int, frac) = (cents / 100, cents % 100);
+    let digits = int.to_string();
+    let mut out = String::new();
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push('\u{a0}');
+        }
+        out.push(ch);
+    }
+    if frac > 0 {
+        let f = format!("{frac:02}");
+        out.push(',');
+        out.push_str(f.trim_end_matches('0'));
+    }
+    if neg { format!("-{out}") } else { out }
+}
+
+/// Текстовый отчёт для чата/соцсетей
+fn stats_text(rep: &stats::Report, s: &stats::Stats, cfg: &stats::StatsCfg) -> String {
+    let bs = sym(&cfg.base);
+    let mut t = String::from("📊 Итоги донатона\n\n");
+    t += &format!("Собрано: {} {bs} (на руки ≈ {} {bs})\n", fmt_money(rep.gross), fmt_money(rep.net));
+    t += &format!("Донатов: {}\n", rep.count);
+    if !rep.rows.is_empty() {
+        t += "\nПо сервисам:\n";
+        for r in &rep.rows {
+            t += &format!(
+                "• {}: {} шт., {} {} (комиссия {}% → {} {}), самый крупный {} {}\n",
+                r.source,
+                r.money.count,
+                fmt_money(r.money.sum),
+                sym(&r.currency),
+                r.fee,
+                fmt_money(r.net),
+                sym(&r.currency),
+                fmt_money(r.money.max),
+                sym(&r.currency)
+            );
+        }
+    }
+    let g = |k: &str| s.twitch.get(k).copied().unwrap_or(0);
+    if !s.twitch.is_empty() {
+        t += &format!(
+            "\nTwitch: подписок {} (Prime {}, подарков {}), фолловеров {}, рейдов {}, битов {}\n",
+            rep.subs,
+            g("prime"),
+            g("gift"),
+            g("follow"),
+            g("raid"),
+            g("bits")
+        );
+    }
+    if !rep.top.is_empty() {
+        t += "\nТоп донатеров:\n";
+        for (i, (n, v)) in rep.top.iter().take(5).enumerate() {
+            t += &format!("{}. {n} — {} {bs}\n", i + 1, fmt_money(*v));
+        }
+    }
+    let total: f64 = s.seconds.values().sum();
+    if total > 0.0 {
+        t += &format!("\nДобавлено времени: {}\n", fmt_hms(total));
+    }
+    t
 }
 
 /// Карточка правила Twitch: галочка, секунды, «проверить». Возвращает true, если нажали «проверить».
@@ -404,6 +477,7 @@ impl eframe::App for App {
                     (Tab::Rules, "Правила"),
                     (Tab::Look, "Вид в OBS"),
                     (Tab::Donations, "Донаты"),
+                    (Tab::Stats, "Статистика"),
                     (Tab::Program, "Программа"),
                 ] {
                     ui.selectable_value(&mut self.tab, t, name);
@@ -431,6 +505,7 @@ impl eframe::App for App {
                 Tab::Rules => self.ui_rules(ui, &mut c),
                 Tab::Look => self.ui_look(ui, &mut c),
                 Tab::Donations => self.ui_donations(ui, &mut c),
+                Tab::Stats => self.ui_stats(ui, &mut c),
                 Tab::Program => self.ui_program(ui, &mut c),
             });
         });
@@ -1112,6 +1187,179 @@ impl App {
             c.st.log.clear();
             c.save_state();
         }
+    }
+
+    fn ui_stats(&mut self, ui: &mut egui::Ui, c: &mut Core) {
+        let rep = stats::report(&c.st.stats, &c.cfg.stats);
+        let base = c.cfg.stats.base.clone();
+        let bs = sym(&base).to_string();
+        let s = c.st.stats.clone();
+
+        ui.add_space(6.0);
+        hint(ui, &format!("Считается с начала донатона ({}). Тестовые донаты и кнопки «проверить» не входят.", ago(s.since)));
+        ui.add_space(4.0);
+
+        // --- главные цифры
+        ui.columns(3, |cols| {
+            let card = |ui: &mut egui::Ui, title: &str, value: String, sub: String, col: Color32| {
+                egui::Frame::group(ui.style()).rounding(10.0).inner_margin(10.0).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new(title).size(12.5).color(MUTED));
+                    ui.label(RichText::new(value).size(22.0).family(FontFamily::Name("bold".into())).color(col));
+                    ui.label(RichText::new(sub).size(12.0).color(MUTED));
+                });
+            };
+            card(&mut cols[0], "Собрано", format!("{} {bs}", fmt_money(rep.gross)), "до комиссий".into(), Color32::WHITE);
+            card(&mut cols[1], "На руки", format!("{} {bs}", fmt_money(rep.net)), format!("комиссии −{} {bs}", fmt_money(rep.gross - rep.net)), OK);
+            let avg = if rep.count > 0 { rep.gross / rep.count as f64 } else { 0.0 };
+            card(&mut cols[2], "Донатов", rep.count.to_string(), format!("в среднем {} {bs}", fmt_money(avg)), ACCENT);
+        });
+        if !rep.no_rate.is_empty() {
+            ui.label(RichText::new(format!("Нет курса для: {} — эти суммы не вошли в «итого». Задай курс внизу.", rep.no_rate.join(", "))).color(WARN));
+        }
+
+        // --- по сервисам
+        section(ui, "ПО СЕРВИСАМ");
+        if rep.rows.is_empty() {
+            hint(ui, "Донатов пока нет.");
+        } else {
+            egui::Grid::new("stats_rows").num_columns(5).spacing([12.0, 8.0]).striped(true).show(ui, |ui| {
+                for h in ["Сервис", "Донатов", "Сумма", "Комиссия", "На руки"] {
+                    ui.label(RichText::new(h).size(12.5).color(MUTED));
+                }
+                ui.end_row();
+                for r in &rep.rows {
+                    ui.horizontal(|ui| {
+                        if let Some(info) = services::by_name(&r.source) {
+                            badge(ui, info, 20.0);
+                        }
+                        ui.label(&r.source);
+                    });
+                    ui.label(r.money.count.to_string());
+                    ui.label(format!("{} {}", fmt_money(r.money.sum), sym(&r.currency)));
+                    let fee = c.cfg.stats.fees.entry(r.source.clone()).or_insert(0.0);
+                    ui.add(egui::DragValue::new(fee).range(0.0..=100.0).speed(0.1).max_decimals(1).suffix(" %"));
+                    ui.label(RichText::new(format!("{} {}", fmt_money(r.net), sym(&r.currency))).color(OK));
+                    ui.end_row();
+                }
+            });
+            hint(ui, "Комиссии стоят примерные — поправь под свои тарифы (смотри в кабинете сервиса). Самый крупный донат по каждому сервису — в отчёте.");
+        }
+
+        // --- Twitch
+        let g = |k: &str| s.twitch.get(k).copied().unwrap_or(0);
+        if !s.twitch.is_empty() {
+            section(ui, "TWITCH");
+            egui::Grid::new("stats_tw").num_columns(2).spacing([16.0, 6.0]).show(ui, |ui| {
+                for (label, v) in [
+                    ("Платные подписки", g("sub").to_string()),
+                    ("Подписки Prime", g("prime").to_string()),
+                    ("Подарочные подписки", g("gift").to_string()),
+                    ("Продления подарочных", g("upgrade").to_string()),
+                    ("Фолловеры", g("follow").to_string()),
+                    ("Рейды", format!("{} (зрителей: {})", g("raid"), g("raid_viewers"))),
+                    ("Биты", format!("{} (≈ ${})", g("bits"), fmt_money(rep.bits_usd))),
+                    ("Награды за баллы", g("points").to_string()),
+                ] {
+                    ui.label(label);
+                    ui.label(RichText::new(v).strong());
+                    ui.end_row();
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label(format!("Подписки всего: {} · доход ≈ ${}", rep.subs, fmt_money(rep.subs_usd)));
+                hint(ui, "за одну:");
+                ui.add(egui::DragValue::new(&mut c.cfg.stats.sub_usd).range(0.0..=100.0).speed(0.05).prefix("$"));
+            });
+            hint(ui, "Доход Twitch — оценка: зависит от твоего договора и страны зрителя. Биты считаются по $0.01.");
+        }
+
+        // --- топ
+        if !rep.top.is_empty() {
+            section(ui, "ТОП ДОНАТЕРОВ");
+            for (i, (name, sum)) in rep.top.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    let medal = match i {
+                        0 => "🥇",
+                        1 => "🥈",
+                        2 => "🥉",
+                        _ => "",
+                    };
+                    ui.label(RichText::new(format!("{}.", i + 1)).color(MUTED));
+                    ui.label(RichText::new(format!("{name} {medal}")).strong());
+                    ui.label(RichText::new(format!("{} {bs}", fmt_money(*sum))).color(ACCENT));
+                });
+            }
+        }
+
+        // --- время
+        if !s.seconds.is_empty() {
+            section(ui, "ДОБАВЛЕНО ВРЕМЕНИ");
+            let mut v: Vec<_> = s.seconds.iter().collect();
+            v.sort_by(|a, b| b.1.total_cmp(a.1));
+            for (src, secs) in v {
+                ui.horizontal(|ui| {
+                    if let Some(info) = services::by_name(src) {
+                        badge(ui, info, 18.0);
+                    }
+                    ui.label(src);
+                    ui.label(RichText::new(fmt_hms(*secs)).strong());
+                });
+            }
+        }
+
+        // --- курсы
+        section(ui, "ВАЛЮТА ИТОГО И КУРСЫ");
+        ui.horizontal(|ui| {
+            ui.label("Считать итого в");
+            egui::ComboBox::from_id_salt("stats_base").selected_text(format!("{base} {bs}")).width(90.0).show_ui(ui, |ui| {
+                for (cur, sy) in CURRENCIES {
+                    ui.selectable_value(&mut c.cfg.stats.base, cur.to_string(), format!("{cur} {sy}"));
+                }
+            });
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Курс за 1:");
+            let mut curs: Vec<String> = CURRENCIES.iter().map(|(c, _)| c.to_string()).collect();
+            for r in &rep.no_rate {
+                if !curs.contains(r) {
+                    curs.push(r.clone());
+                }
+            }
+            for cur in curs.iter().filter(|c| c.as_str() != "RUB") {
+                let v = c.cfg.stats.rates.entry(cur.clone()).or_insert(0.0);
+                ui.label(format!("{cur}:"));
+                ui.add(egui::DragValue::new(v).range(0.0..=1_000_000.0).speed(0.1).max_decimals(2).suffix(" ₽"));
+            }
+        });
+        hint(ui, "Курсы к рублю задаёшь сам — программа не берёт их из интернета.");
+
+        // --- кнопки
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            if ui.button("📋  Скопировать отчёт").clicked() {
+                win::copy_to_clipboard(&stats_text(&rep, &s, &c.cfg.stats));
+                self.toast("Отчёт скопирован — можно вставить в Telegram/Discord");
+            }
+            if !self.confirm_stats {
+                if ui.button("Обнулить статистику…").clicked() {
+                    self.confirm_stats = true;
+                }
+            }
+        });
+        if self.confirm_stats {
+            ui.label(RichText::new("Обнулить статистику? Таймер и список донатов не тронутся.").color(WARN));
+            ui.horizontal(|ui| {
+                if ui.button("Да, обнулить").clicked() {
+                    c.reset_stats();
+                    self.confirm_stats = false;
+                }
+                if ui.button("Отмена").clicked() {
+                    self.confirm_stats = false;
+                }
+            });
+        }
+        hint(ui, "«Сброс» таймера на вкладке «Таймер» тоже начинает статистику заново.");
     }
 
     fn ui_program(&mut self, ui: &mut egui::Ui, c: &mut Core) {

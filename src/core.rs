@@ -160,6 +160,7 @@ pub struct Config {
     /// свои стили — хранятся только у этого пользователя
     pub my_styles: Vec<crate::presets::Preset>,
     pub twitch: Twitch,
+    pub stats: crate::stats::StatsCfg,
 }
 
 // ------------------------------------------------------------------ Twitch
@@ -253,6 +254,7 @@ impl Default for Config {
             overlay: Overlay::default(),
             my_styles: vec![],
             twitch: Twitch::default(),
+            stats: Default::default(),
         }
     }
 }
@@ -321,6 +323,7 @@ pub struct State {
     pub dl_init: bool,
     pub dl_token_hash: String,
     pub seen: BTreeMap<String, Seen>,
+    pub stats: crate::stats::Stats,
 }
 impl Default for State {
     fn default() -> Self {
@@ -338,6 +341,7 @@ impl Default for State {
             dl_init: false,
             dl_token_hash: String::new(),
             seen: BTreeMap::new(),
+            stats: Default::default(),
         }
     }
 }
@@ -392,7 +396,21 @@ fn write_json<T: Serialize>(name: &str, v: &T) {
 
 impl Core {
     pub fn load() -> Self {
-        Core::new(read_json("config.json"), read_json("state.json"))
+        let mut c = Core::new(read_json("config.json"), read_json("state.json"));
+        // первый запуск со статистикой: собираем её из того, что есть в списке донатов
+        if c.st.stats.since == 0.0 {
+            let mut s = crate::stats::Stats::default();
+            for e in c.st.log.iter().rev() {
+                if e.source != crate::stats::TEST_SOURCE && e.label.is_empty() && e.amount > 0.0 {
+                    s.add_donation(&e.source, &e.name, e.amount, &e.currency, e.seconds as f64, e.ts);
+                }
+            }
+            if s.since == 0.0 {
+                s.since = now();
+            }
+            c.st.stats = s;
+        }
+        c
     }
 
     pub fn new(cfg: Config, st: State) -> Self {
@@ -463,6 +481,20 @@ impl Core {
             Some(Event { source: "Twitch".into(), name: name.into(), label: label.clone(), ..Default::default() }),
         );
         log(&format!("[Twitch] {name}: {label} -> +{added:.0} сек"));
+        if !force {
+            let (kind, extra) = match ev {
+                TwEvent::PaidSub { .. } => ("sub", None),
+                TwEvent::Prime { .. } => ("prime", None),
+                TwEvent::Gift { .. } => ("gift", None),
+                TwEvent::GiftUpgrade => ("upgrade", None),
+                TwEvent::Follow => ("follow", None),
+                TwEvent::Raid { viewers } => ("raid", Some(("raid_viewers", *viewers))),
+                TwEvent::Bits { bits } => ("cheers", Some(("bits", *bits))),
+                TwEvent::Points { .. } => ("points", None),
+            };
+            self.st.stats.add_twitch(kind, extra, added, now());
+            self.save_state();
+        }
         true
     }
 
@@ -538,7 +570,7 @@ impl Core {
         self.st.remaining = secs.max(0.0);
         self.st.total_added = 0.0;
         self.st.log.clear();
-        self.save_state();
+        self.reset_stats();
     }
 
     /// Добавить (или отнять) время. Возвращает фактически добавленные секунды (с учётом потолка).
@@ -601,6 +633,16 @@ impl Core {
             }),
         );
         log(&format!("[{source}] {name}: {amount} {currency} -> +{:.0} сек", added));
+        if source != crate::stats::TEST_SOURCE {
+            self.st.stats.add_donation(source, name, amount, &currency, added, now());
+            self.save_state();
+        }
+    }
+
+    /// Статистика с нуля (новый донатон)
+    pub fn reset_stats(&mut self) {
+        self.st.stats = crate::stats::Stats { since: now(), ..Default::default() };
+        self.save_state();
     }
 }
 
@@ -610,6 +652,22 @@ mod tests {
 
     fn core() -> Core {
         Core::new(Config::default(), State::default())
+    }
+
+    #[test]
+    fn stats_skip_tests_and_count_real() {
+        let mut c = core();
+        c.handle_donation("Тест", "a", 500.0, "RUB", "");
+        c.handle_donation("DonatePay", "b", 300.0, "RUB", "");
+        c.cfg.twitch.sub_paid = TwRule { on: true, seconds: 60.0 };
+        c.handle_twitch(&TwEvent::PaidSub { tier: "1000".into(), months: 1 }, "x", true); // «проверить»
+        c.handle_twitch(&TwEvent::PaidSub { tier: "1000".into(), months: 1 }, "y", false);
+        let s = &c.st.stats;
+        assert_eq!(s.money.len(), 1);
+        assert_eq!(s.money["DonatePay|RUB"].sum, 300.0);
+        assert_eq!(s.twitch["sub"], 1);
+        c.reset(3600.0);
+        assert!(c.st.stats.money.is_empty());
     }
 
     #[test]
