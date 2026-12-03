@@ -23,11 +23,27 @@ use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIc
 const TITLE: &str = "Donathon Timer";
 const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 
-const ACCENT: Color32 = Color32::from_rgb(255, 77, 109);
-const MUTED: Color32 = Color32::from_rgb(147, 150, 163);
-const OK: Color32 = Color32::from_rgb(62, 207, 142);
-const ERR: Color32 = Color32::from_rgb(255, 107, 107);
-const WARN: Color32 = Color32::from_rgb(245, 185, 66);
+// спокойная палитра: приглушённые цвета, текст не чисто белый — глаза не устают
+const ACCENT: Color32 = Color32::from_rgb(124, 112, 226);
+const ACCENT_HI: Color32 = Color32::from_rgb(140, 128, 238);
+const TEXT: Color32 = Color32::from_rgb(224, 226, 234);
+const MUTED: Color32 = Color32::from_rgb(136, 140, 156);
+const OK: Color32 = Color32::from_rgb(98, 196, 148);
+const ERR: Color32 = Color32::from_rgb(226, 112, 112);
+const WARN: Color32 = Color32::from_rgb(222, 184, 116);
+const NEUTRAL_BTN: Color32 = Color32::from_rgb(52, 54, 68);
+
+/// плавное замедление в конце (0..1 → 0..1)
+fn ease_out(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+
+fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
+}
 
 const FONTS: &[&str] = &[
     "Rubik", "Montserrat", "Unbounded", "Exo 2", "Tektur", "Oswald", "Russo One", "Dela Gothic One",
@@ -127,6 +143,11 @@ struct App {
     tokens: [String; services::COUNT],
     da_setup: bool,
     tw_setup: bool,
+    /// анимации: прибавка времени и смена вкладки
+    last_total: Option<f64>,
+    bump: Option<(Instant, f64)>,
+    shown_tab: Tab,
+    tab_since: Instant,
     presets: presets::Store,
     style_name: String,
     set_h: u32,
@@ -159,6 +180,10 @@ impl App {
             tokens: Default::default(),
             da_setup: false,
             tw_setup: false,
+            last_total: None,
+            bump: None,
+            shown_tab: Tab::Timer,
+            tab_since: Instant::now(),
             presets: presets::load(),
             style_name: String::new(),
             set_h: 1,
@@ -203,16 +228,31 @@ fn setup_style(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 
     let mut v = egui::Visuals::dark();
-    v.panel_fill = Color32::from_rgb(22, 23, 29);
-    v.window_fill = Color32::from_rgb(31, 33, 41);
+    v.panel_fill = Color32::from_rgb(23, 24, 31);
+    v.window_fill = Color32::from_rgb(30, 31, 40);
+    v.faint_bg_color = Color32::from_rgb(28, 29, 37);
     // поля ввода чуть светлее фона, чтобы их было видно
-    v.extreme_bg_color = Color32::from_rgb(38, 40, 50);
+    v.extreme_bg_color = Color32::from_rgb(36, 38, 48);
     v.selection.bg_fill = ACCENT;
-    v.widgets.inactive.rounding = 6.0.into();
-    v.widgets.hovered.rounding = 6.0.into();
-    v.widgets.active.rounding = 6.0.into();
+    v.selection.stroke = Stroke::new(1.0_f32, Color32::from_rgb(236, 234, 255));
+    v.hyperlink_color = Color32::from_rgb(162, 152, 246);
+    v.window_stroke = Stroke::new(1.0_f32, Color32::from_rgb(44, 46, 58));
+    let w = &mut v.widgets;
+    w.noninteractive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(42, 44, 56));
+    w.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT);
+    for (st, bg) in [(&mut w.inactive, (40, 42, 54)), (&mut w.hovered, (50, 52, 66)), (&mut w.active, (60, 62, 78)), (&mut w.open, (46, 48, 60))] {
+        let c = Color32::from_rgb(bg.0, bg.1, bg.2);
+        st.bg_fill = c;
+        st.weak_bg_fill = c;
+        st.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(bg.0 + 8, bg.1 + 8, bg.2 + 10));
+        st.fg_stroke = Stroke::new(1.0_f32, TEXT);
+        st.rounding = 8.0.into();
+    }
+    w.hovered.expansion = 1.0;
     ctx.set_visuals(v);
     ctx.style_mut(|s| {
+        // все переходы цвета (наведение, нажатие) — плавные
+        s.animation_time = 0.18;
         s.spacing.item_spacing = Vec2::new(8.0, 7.0);
         s.spacing.button_padding = Vec2::new(10.0, 5.0);
         s.text_styles.insert(egui::TextStyle::Body, FontId::proportional(15.0));
@@ -381,12 +421,18 @@ fn hint(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).size(12.5).color(MUTED));
 }
 
-fn big_button(ui: &mut egui::Ui, text: &str, fill: Option<Color32>) -> egui::Response {
-    let mut b = egui::Button::new(RichText::new(text).size(17.0).strong().color(Color32::WHITE));
-    if let Some(f) = fill {
-        b = b.fill(f);
-    }
-    ui.add_sized([ui.available_width(), 38.0], b)
+/// Большая кнопка: цвет плавно светлеет при наведении
+fn big_button(ui: &mut egui::Ui, text: &str, fill: Color32, hover: Color32) -> egui::Response {
+    let id = ui.id().with(("big_btn", text));
+    let hovered = ui.ctx().data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+    let t = ui.ctx().animate_bool_with_time(id, hovered, 0.18);
+    let b = egui::Button::new(RichText::new(text).size(17.0).strong().color(Color32::from_rgb(244, 244, 250)))
+        .fill(lerp_color(fill, hover, t))
+        .stroke(Stroke::NONE)
+        .rounding(10.0);
+    let r = ui.add_sized([ui.available_width(), 40.0], b);
+    ui.ctx().data_mut(|d| d.insert_temp(id, r.hovered()));
+    r
 }
 
 impl eframe::App for App {
@@ -447,9 +493,43 @@ impl eframe::App for App {
             }
             ui.add_space(8.0);
             let rem = c.remaining();
+            // прибавилось время (донат, Twitch, кнопки) — мягкая вспышка и всплывающее «+5:00»
+            let total = c.st.total_added;
+            if let Some(prev) = self.last_total {
+                if total > prev + 0.5 {
+                    self.bump = Some((Instant::now(), total - prev));
+                } else if total < prev {
+                    self.bump = None; // сброс
+                }
+            }
+            self.last_total = Some(total);
+            let bump_t = self.bump.map(|(at, _)| at.elapsed().as_secs_f32());
+            if matches!(bump_t, Some(t) if t > 1.8) {
+                self.bump = None;
+            }
             ui.vertical_centered(|ui| {
-                let col = if c.st.running { Color32::WHITE } else { WARN };
-                ui.label(RichText::new(fmt_hms(rem)).size(58.0).family(FontFamily::Name("bold".into())).color(col));
+                let base = if c.st.running { TEXT } else { WARN };
+                let col = match bump_t {
+                    Some(t) if t < 1.8 => lerp_color(OK, base, ease_out(t / 1.4)),
+                    _ => base,
+                };
+                let timer = ui.label(RichText::new(fmt_hms(rem)).size(58.0).family(FontFamily::Name("bold".into())).color(col));
+                if let (Some(t), Some((_, added))) = (bump_t, self.bump) {
+                    if t < 1.8 {
+                        let k = ease_out(t / 1.8);
+                        let alpha = if t < 0.15 { t / 0.15 } else { 1.0 - ((t - 0.15) / 1.65).clamp(0.0, 1.0) };
+                        // справа от цифр, плавно всплывает вверх и тает
+                        let pos = timer.rect.right_center() + Vec2::new(8.0, 6.0 - 18.0 * k);
+                        ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("bump"))).text(
+                            pos,
+                            Align2::LEFT_CENTER,
+                            fmt_add(added.round() as i64),
+                            FontId::new(22.0, FontFamily::Name("bold".into())),
+                            OK.gamma_multiply(alpha),
+                        );
+                        ui.ctx().request_repaint();
+                    }
+                }
                 let status = if !c.st.running {
                     "на паузе"
                 } else if rem <= 0.0 {
@@ -460,8 +540,9 @@ impl eframe::App for App {
                 ui.label(RichText::new(status).color(MUTED));
             });
             ui.add_space(6.0);
-            let label = if c.st.running { "⏸  Пауза" } else { "▶  Старт" };
-            if big_button(ui, label, Some(ACCENT)).clicked() {
+            let (label, fill, hover) =
+                if c.st.running { ("⏸  Пауза", NEUTRAL_BTN, Color32::from_rgb(64, 66, 82)) } else { ("▶  Старт", ACCENT, ACCENT_HI) };
+            if big_button(ui, label, fill, hover).clicked() {
                 if c.st.running {
                     c.pause()
                 } else {
@@ -486,18 +567,47 @@ impl eframe::App for App {
             ui.add_space(4.0);
         });
 
+        // уведомление: всплывает снизу, плавно появляется и тает
         if let Some((msg, at)) = &self.toast {
-            if at.elapsed() < Duration::from_millis(1800) {
+            let t = at.elapsed().as_secs_f32();
+            const LIFE: f32 = 2.2;
+            if t < LIFE {
+                let appear = ease_out(t / 0.22);
+                let alpha = if t > LIFE - 0.4 { (LIFE - t) / 0.4 } else { appear };
                 let msg = msg.clone();
-                egui::TopBottomPanel::bottom("toast").show(ctx, |ui| {
-                    ui.vertical_centered(|ui| ui.label(RichText::new(msg).color(OK).strong()));
-                });
+                egui::Area::new(egui::Id::new("toast"))
+                    .order(egui::Order::Foreground)
+                    .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -18.0 + 12.0 * (1.0 - appear)))
+                    .interactable(false)
+                    .show(ctx, |ui| {
+                        ui.set_opacity(alpha);
+                        egui::Frame::none()
+                            .fill(Color32::from_rgb(38, 42, 54))
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(60, 66, 82)))
+                            .rounding(20.0)
+                            .inner_margin(egui::Margin::symmetric(16.0, 8.0))
+                            .shadow(egui::epaint::Shadow { offset: Vec2::new(0.0, 4.0), blur: 16.0, spread: 0.0, color: Color32::from_black_alpha(90) })
+                            .show(ui, |ui| ui.label(RichText::new(msg).color(OK)));
+                    });
+                ctx.request_repaint();
             } else {
                 self.toast = None;
             }
         }
 
+        // смена вкладки — содержимое мягко проявляется и чуть съезжает на место
+        if self.shown_tab != self.tab {
+            self.shown_tab = self.tab;
+            self.tab_since = Instant::now();
+        }
+        let fade = ease_out(self.tab_since.elapsed().as_secs_f32() / 0.22);
+        if fade < 1.0 {
+            ctx.request_repaint();
+        }
+
         egui::CentralPanel::default().show(ctx, |ui| {
+            ui.set_opacity(0.25 + 0.75 * fade);
+            ui.add_space(6.0 * (1.0 - fade));
             egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| match self.tab {
                 Tab::Timer => self.ui_timer(ui, &mut c),
                 Tab::Services => self.ui_services(ui, &mut c),
@@ -714,7 +824,7 @@ impl App {
             hint(ui, "1. Открой donationalerts.com/application/clients → «Создать приложение».");
             ui.horizontal_wrapped(|ui| {
                 hint(ui, "2. Название любое, в поле «URL перенаправления» вставь:");
-                ui.label(RichText::new(&redirect).monospace().color(Color32::WHITE));
+                ui.label(RichText::new(&redirect).monospace().color(TEXT));
                 if ui.small_button("копировать").clicked() {
                     win::copy_to_clipboard(&redirect);
                     self.toast("Скопировано");
@@ -867,7 +977,7 @@ impl App {
                 hint(ui, "1. Открой dev.twitch.tv/console → «Register Your Application».");
                 ui.horizontal_wrapped(|ui| {
                     hint(ui, "2. Название любое, категория любая, в «OAuth Redirect URLs» вставь:");
-                    ui.label(RichText::new(&redirect).monospace().color(Color32::WHITE));
+                    ui.label(RichText::new(&redirect).monospace().color(TEXT));
                     if ui.small_button("копировать").clicked() {
                         win::copy_to_clipboard(&redirect);
                         self.toast("Скопировано");
@@ -1209,7 +1319,7 @@ impl App {
                     ui.label(RichText::new(sub).size(12.0).color(MUTED));
                 });
             };
-            card(&mut cols[0], "Собрано", format!("{} {bs}", fmt_money(rep.gross)), "до комиссий".into(), Color32::WHITE);
+            card(&mut cols[0], "Собрано", format!("{} {bs}", fmt_money(rep.gross)), "до комиссий".into(), TEXT);
             card(&mut cols[1], "На руки", format!("{} {bs}", fmt_money(rep.net)), format!("комиссии −{} {bs}", fmt_money(rep.gross - rep.net)), OK);
             let avg = if rep.count > 0 { rep.gross / rep.count as f64 } else { 0.0 };
             card(&mut cols[2], "Донатов", rep.count.to_string(), format!("в среднем {} {bs}", fmt_money(avg)), ACCENT);
@@ -1434,7 +1544,7 @@ impl App {
         });
         ui.add_space(6.0);
         if !self.confirm_quit {
-            if ui.button(RichText::new("⏻  Выключить таймер полностью").color(ERR)).clicked() {
+            if ui.button(RichText::new("Выключить таймер полностью").color(ERR)).clicked() {
                 self.confirm_quit = true;
             }
         } else {
