@@ -198,6 +198,8 @@ pub struct Config {
     pub twitch: Twitch,
     pub stats: crate::stats::StatsCfg,
     pub hotkeys: crate::hotkeys::Hotkeys,
+    /// оформление самой программы
+    pub theme: crate::theme::Theme,
 }
 
 // ------------------------------------------------------------------ Twitch
@@ -293,6 +295,7 @@ impl Default for Config {
             twitch: Twitch::default(),
             stats: Default::default(),
             hotkeys: Default::default(),
+            theme: Default::default(),
         }
     }
 }

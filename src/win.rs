@@ -119,3 +119,25 @@ pub fn set_autostart(on: bool) -> Result<(), String> {
         }
     }
 }
+
+/// Окно «Открыть файл» для картинки. Блокирует — вызывать не из потока окна.
+pub fn pick_image() -> Option<std::path::PathBuf> {
+    use windows_sys::Win32::UI::Controls::Dialogs::*;
+    let filter: Vec<u16> = "Картинки (png, jpg, webp, gif, bmp)\0*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp\0Все файлы\0*.*\0\0".encode_utf16().collect();
+    let title: Vec<u16> = "Картинка на фон программы\0".encode_utf16().collect();
+    let mut buf = vec![0u16; 2048];
+    unsafe {
+        let mut ofn: OPENFILENAMEW = std::mem::zeroed();
+        ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+        ofn.lpstrFilter = filter.as_ptr();
+        ofn.lpstrFile = buf.as_mut_ptr();
+        ofn.nMaxFile = buf.len() as u32;
+        ofn.lpstrTitle = title.as_ptr();
+        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER;
+        if GetOpenFileNameW(&mut ofn) == 0 {
+            return None;
+        }
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(0);
+    (len > 0).then(|| String::from_utf16_lossy(&buf[..len]).into())
+}

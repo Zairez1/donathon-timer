@@ -11,6 +11,7 @@ mod presets;
 mod rates;
 mod services;
 mod stats;
+mod theme;
 mod twitch;
 mod update;
 mod win;
@@ -26,14 +27,10 @@ const TITLE: &str = "Donathon Timer";
 const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 
 // спокойная палитра: приглушённые цвета, текст не чисто белый — глаза не устают
-const ACCENT: Color32 = Color32::from_rgb(124, 112, 226);
-const ACCENT_HI: Color32 = Color32::from_rgb(140, 128, 238);
-const TEXT: Color32 = Color32::from_rgb(224, 226, 234);
 const MUTED: Color32 = Color32::from_rgb(136, 140, 156);
 const OK: Color32 = Color32::from_rgb(98, 196, 148);
 const ERR: Color32 = Color32::from_rgb(226, 112, 112);
 const WARN: Color32 = Color32::from_rgb(222, 184, 116);
-const NEUTRAL_BTN: Color32 = Color32::from_rgb(52, 54, 68);
 
 /// плавное замедление в конце (0..1 → 0..1)
 fn ease_out(t: f32) -> f32 {
@@ -172,6 +169,13 @@ struct App {
     /// какую горячую клавишу сейчас назначаем
     capturing: Option<usize>,
     capture_msg: String,
+    /// картинка на фоне программы: путь и загруженная текстура
+    bg_path: String,
+    bg_tex: Option<egui::TextureHandle>,
+    bg_err: String,
+    applied_theme: Option<(theme::Theme, bool)>,
+    /// выбранный в окне выбора файл (окно открывается в отдельном потоке)
+    picked: Arc<Mutex<Option<std::path::PathBuf>>>,
 }
 
 impl App {
@@ -213,6 +217,11 @@ impl App {
             hk,
             capturing: None,
             capture_msg: String::new(),
+            bg_path: String::new(),
+            bg_tex: None,
+            bg_err: String::new(),
+            applied_theme: None,
+            picked: Default::default(),
         }
     }
 
@@ -239,29 +248,8 @@ fn setup_style(ctx: &egui::Context) {
     }
     ctx.set_fonts(fonts);
 
-    let mut v = egui::Visuals::dark();
-    v.panel_fill = Color32::from_rgb(23, 24, 31);
-    v.window_fill = Color32::from_rgb(30, 31, 40);
-    v.faint_bg_color = Color32::from_rgb(28, 29, 37);
-    // поля ввода чуть светлее фона, чтобы их было видно
-    v.extreme_bg_color = Color32::from_rgb(36, 38, 48);
-    v.selection.bg_fill = ACCENT;
-    v.selection.stroke = Stroke::new(1.0_f32, Color32::from_rgb(236, 234, 255));
-    v.hyperlink_color = Color32::from_rgb(162, 152, 246);
-    v.window_stroke = Stroke::new(1.0_f32, Color32::from_rgb(44, 46, 58));
-    let w = &mut v.widgets;
-    w.noninteractive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(42, 44, 56));
-    w.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT);
-    for (st, bg) in [(&mut w.inactive, (40, 42, 54)), (&mut w.hovered, (50, 52, 66)), (&mut w.active, (60, 62, 78)), (&mut w.open, (46, 48, 60))] {
-        let c = Color32::from_rgb(bg.0, bg.1, bg.2);
-        st.bg_fill = c;
-        st.weak_bg_fill = c;
-        st.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(bg.0 + 8, bg.1 + 8, bg.2 + 10));
-        st.fg_stroke = Stroke::new(1.0_f32, TEXT);
-        st.rounding = 8.0.into();
-    }
-    w.hovered.expansion = 1.0;
-    ctx.set_visuals(v);
+    // цвета — по теме из настроек (theme::apply в update)
+    theme::apply(ctx, &theme::Theme::default(), false);
     ctx.style_mut(|s| {
         // все переходы цвета (наведение, нажатие) — плавные
         s.animation_time = 0.18;
@@ -438,7 +426,7 @@ fn big_button(ui: &mut egui::Ui, text: &str, fill: Color32, hover: Color32) -> e
     let id = ui.id().with(("big_btn", text));
     let hovered = ui.ctx().data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
     let t = ui.ctx().animate_bool_with_time(id, hovered, 0.18);
-    let b = egui::Button::new(RichText::new(text).size(17.0).strong().color(Color32::from_rgb(244, 244, 250)))
+    let b = egui::Button::new(RichText::new(text).size(17.0).strong().color(if theme::is_light(fill) { Color32::from_rgb(24, 24, 32) } else { Color32::from_rgb(244, 244, 250) }))
         .fill(lerp_color(fill, hover, t))
         .stroke(Stroke::NONE)
         .rounding(10.0);
@@ -472,8 +460,21 @@ impl eframe::App for App {
         if !c.cfg.app.show_in_taskbar && ctx.input(|i| i.viewport().minimized == Some(true)) {
             win::hide(TITLE);
         }
+        // выбранная картинка для фона — копируем к программе
+        if let Some(src) = self.picked.lock().unwrap().take() {
+            match set_bg_image(ctx, &src) {
+                Ok(path) => {
+                    c.cfg.theme.bg_image = path;
+                    self.bg_err.clear();
+                }
+                Err(e) => self.bg_err = e,
+            }
+        }
         let before = c.cfg.clone();
-
+        self.sync_theme(ctx, &c.cfg.theme);
+        if let Some(tex) = &self.bg_tex {
+            paint_bg(ctx, tex, c.cfg.theme.bg_dim);
+        }
         // проверка обновлений: через 5 с после запуска и потом раз в 6 часов
         if c.cfg.app.auto_update && Instant::now() >= self.next_check {
             self.next_check = Instant::now() + Duration::from_secs(6 * 3600);
@@ -520,7 +521,8 @@ impl eframe::App for App {
                 self.bump = None;
             }
             ui.vertical_centered(|ui| {
-                let base = if c.st.running { TEXT } else { WARN };
+                let paused = if theme::is_light(theme::bg()) { Color32::from_rgb(176, 120, 28) } else { WARN };
+                let base = if c.st.running { theme::text() } else { paused };
                 let col = match bump_t {
                     Some(t) if t < 1.8 => lerp_color(OK, base, ease_out(t / 1.4)),
                     _ => base,
@@ -553,7 +555,7 @@ impl eframe::App for App {
             });
             ui.add_space(6.0);
             let (label, fill, hover) =
-                if c.st.running { ("⏸  Пауза", NEUTRAL_BTN, Color32::from_rgb(64, 66, 82)) } else { ("▶  Старт", ACCENT, ACCENT_HI) };
+                if c.st.running { ("⏸  Пауза", theme::raised(29), theme::raised(41)) } else { ("▶  Старт", theme::accent(), theme::accent_hi()) };
             if big_button(ui, label, fill, hover).clicked() {
                 if c.st.running {
                     c.pause()
@@ -594,8 +596,8 @@ impl eframe::App for App {
                     .show(ctx, |ui| {
                         ui.set_opacity(alpha);
                         egui::Frame::none()
-                            .fill(Color32::from_rgb(38, 42, 54))
-                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(60, 66, 82)))
+                            .fill(theme::raised(15))
+                            .stroke(Stroke::new(1.0_f32, theme::raised(37)))
                             .rounding(20.0)
                             .inner_margin(egui::Margin::symmetric(16.0, 8.0))
                             .shadow(egui::epaint::Shadow { offset: Vec2::new(0.0, 4.0), blur: 16.0, spread: 0.0, color: Color32::from_black_alpha(90) })
@@ -844,7 +846,7 @@ impl App {
             hint(ui, "1. Открой donationalerts.com/application/clients → «Создать приложение».");
             ui.horizontal_wrapped(|ui| {
                 hint(ui, "2. Название любое, в поле «URL перенаправления» вставь:");
-                ui.label(RichText::new(&redirect).monospace().color(TEXT));
+                ui.label(RichText::new(&redirect).monospace().color(theme::text()));
                 if ui.small_button("копировать").clicked() {
                     win::copy_to_clipboard(&redirect);
                     self.toast("Скопировано");
@@ -997,7 +999,7 @@ impl App {
                 hint(ui, "1. Открой dev.twitch.tv/console → «Register Your Application».");
                 ui.horizontal_wrapped(|ui| {
                     hint(ui, "2. Название любое, категория любая, в «OAuth Redirect URLs» вставь:");
-                    ui.label(RichText::new(&redirect).monospace().color(TEXT));
+                    ui.label(RichText::new(&redirect).monospace().color(theme::text()));
                     if ui.small_button("копировать").clicked() {
                         win::copy_to_clipboard(&redirect);
                         self.toast("Скопировано");
@@ -1380,7 +1382,7 @@ impl App {
                 if let Some(info) = services::by_name(&e.source) {
                     badge(ui, info, 20.0);
                 }
-                ui.label(RichText::new(fmt_add(e.seconds)).color(ACCENT).strong());
+                ui.label(RichText::new(fmt_add(e.seconds)).color(theme::accent()).strong());
                 ui.label(RichText::new(&e.name).strong());
                 if e.label.is_empty() {
                     ui.label(format!("· {} {}", (e.amount * 100.0).round() / 100.0, sym(&e.currency)));
@@ -1420,10 +1422,10 @@ impl App {
                     ui.label(RichText::new(sub).size(12.0).color(MUTED));
                 });
             };
-            card(&mut cols[0], "Собрано", format!("{} {bs}", fmt_money(rep.gross)), "до комиссий".into(), TEXT);
+            card(&mut cols[0], "Собрано", format!("{} {bs}", fmt_money(rep.gross)), "до комиссий".into(), theme::text());
             card(&mut cols[1], "На руки", format!("{} {bs}", fmt_money(rep.net)), format!("комиссии −{} {bs}", fmt_money(rep.gross - rep.net)), OK);
             let avg = if rep.count > 0 { rep.gross / rep.count as f64 } else { 0.0 };
-            card(&mut cols[2], "Донатов", rep.count.to_string(), format!("в среднем {} {bs}", fmt_money(avg)), ACCENT);
+            card(&mut cols[2], "Донатов", rep.count.to_string(), format!("в среднем {} {bs}", fmt_money(avg)), theme::accent());
         });
         if !rep.no_rate.is_empty() {
             ui.label(RichText::new(format!("Нет курса для: {} — эти суммы не вошли в «итого». Задай курс внизу.", rep.no_rate.join(", "))).color(WARN));
@@ -1498,8 +1500,8 @@ impl App {
                         _ => MUTED,
                     };
                     ui.label(RichText::new(format!("{}.", i + 1)).color(place).strong());
-                    ui.label(RichText::new(name).strong().color(if i < 3 { place } else { TEXT }));
-                    ui.label(RichText::new(format!("{} {bs}", fmt_money(*sum))).color(ACCENT));
+                    ui.label(RichText::new(name).strong().color(if i < 3 { place } else { theme::text() }));
+                    ui.label(RichText::new(format!("{} {bs}", fmt_money(*sum))).color(theme::accent()));
                 });
             }
         }
@@ -1598,6 +1600,8 @@ impl App {
     }
 
     fn ui_program(&mut self, ui: &mut egui::Ui, c: &mut Core) {
+        self.ui_theme(ui, c);
+
         section(ui, "ОКНО");
         if ui.checkbox(&mut c.cfg.app.show_in_taskbar, "показывать на панели задач").changed() {
             win::set_taskbar(TITLE, c.cfg.app.show_in_taskbar);
@@ -1690,6 +1694,88 @@ impl App {
 
 /// Примерный вид таймера: цвет, обводка, тень, свечение, подложка.
 impl App {
+    fn sync_theme(&mut self, ctx: &egui::Context, t: &theme::Theme) {
+        if t.bg_image != self.bg_path {
+            self.bg_path = t.bg_image.clone();
+            self.bg_tex = None;
+            if !t.bg_image.is_empty() {
+                match load_bg(ctx, &t.bg_image) {
+                    Ok(tex) => self.bg_tex = Some(tex),
+                    Err(e) => self.bg_err = format!("Картинка не открылась: {e}"),
+                }
+            }
+        }
+        let key = (t.clone(), self.bg_tex.is_some());
+        if self.applied_theme.as_ref() != Some(&key) {
+            theme::apply(ctx, t, key.1);
+            self.applied_theme = Some(key);
+        }
+    }
+
+    fn ui_theme(&mut self, ui: &mut egui::Ui, c: &mut Core) {
+        section(ui, "ОФОРМЛЕНИЕ ПРОГРАММЫ");
+        ui.horizontal_wrapped(|ui| {
+            for (name, p) in theme::PRESETS {
+                let (bg, acc, tx) = (theme::hex(p.bg, Color32::BLACK), theme::hex(p.accent, Color32::WHITE), theme::hex(p.text, Color32::WHITE));
+                let cur = c.cfg.theme.accent == p.accent && c.cfg.theme.bg == p.bg && c.cfg.theme.text == p.text;
+                let b = egui::Button::new(RichText::new(*name).color(tx)).fill(bg).stroke(Stroke::new(if cur { 2.5_f32 } else { 1.5 }, acc)).rounding(8.0);
+                if ui.add(b).clicked() {
+                    c.cfg.theme.accent = p.accent.into();
+                    c.cfg.theme.bg = p.bg.into();
+                    c.cfg.theme.text = p.text.into();
+                }
+            }
+        });
+        ui.add_space(4.0);
+        egui::Grid::new("theme").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
+            ui.label("Акцент (кнопки)");
+            color_edit(ui, &mut c.cfg.theme.accent);
+            ui.end_row();
+            ui.label("Фон");
+            color_edit(ui, &mut c.cfg.theme.bg);
+            ui.end_row();
+            ui.label("Текст");
+            color_edit(ui, &mut c.cfg.theme.text);
+            ui.end_row();
+            ui.label("Картинка на фоне");
+            ui.horizontal(|ui| {
+                if ui.button("Выбрать картинку…").clicked() {
+                    let picked = self.picked.clone();
+                    let ctx = ui.ctx().clone();
+                    std::thread::spawn(move || {
+                        if let Some(p) = win::pick_image() {
+                            *picked.lock().unwrap() = Some(p);
+                            ctx.request_repaint();
+                        }
+                    });
+                }
+                if !c.cfg.theme.bg_image.is_empty() && ui.button("Убрать").clicked() {
+                    let _ = std::fs::remove_file(&c.cfg.theme.bg_image);
+                    c.cfg.theme.bg_image.clear();
+                    self.bg_err.clear();
+                }
+            });
+            ui.end_row();
+            if !c.cfg.theme.bg_image.is_empty() {
+                ui.label("Затемнение картинки");
+                ui.add(egui::Slider::new(&mut c.cfg.theme.bg_dim, 0.0..=95.0).suffix(" %").integer());
+                ui.end_row();
+            }
+        });
+        if !self.bg_err.is_empty() {
+            ui.label(RichText::new(&self.bg_err).color(ERR));
+        }
+        ui.horizontal(|ui| {
+            hint(ui, "Картинка копируется к программе — исходный файл можно удалять.");
+            if ui.small_button("Как было").clicked() {
+                let img = std::mem::take(&mut c.cfg.theme.bg_image);
+                let _ = std::fs::remove_file(&img);
+                c.cfg.theme = theme::Theme::default();
+                self.bg_err.clear();
+            }
+        });
+    }
+
     fn stop_capture(&mut self) {
         if self.capturing.take().is_some() {
             self.hk.suspended.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -1746,7 +1832,7 @@ impl App {
             for (i, h) in c.cfg.hotkeys.list.iter_mut().enumerate() {
                 let capturing = self.capturing == Some(i);
                 let text = if capturing { "нажми сочетание…".to_string() } else { h.combo_text() };
-                let col = if capturing { ACCENT_HI } else if h.key.is_empty() { MUTED } else { TEXT };
+                let col = if capturing { theme::accent_hi() } else if h.key.is_empty() { MUTED } else { theme::text() };
                 let r = ui
                     .add(egui::Button::new(RichText::new(text).color(col)).min_size(Vec2::new(150.0, 0.0)))
                     .on_hover_text("Нажми и затем нужное сочетание клавиш. Esc — отмена.");
@@ -1813,6 +1899,55 @@ impl App {
         });
         hint(ui, "Если клавиша «занята другой программой» — её уже забрал Discord, OBS или игра; назначь другую.");
     }
+}
+
+/// Загрузить картинку фона (большие уменьшаются, чтобы не есть память)
+fn load_bg(ctx: &egui::Context, path: &str) -> Result<egui::TextureHandle, String> {
+    let img = image::open(path).map_err(|e| e.to_string())?;
+    let img = if img.width() > 1920 || img.height() > 1920 { img.resize(1920, 1920, image::imageops::FilterType::Triangle) } else { img };
+    let rgba = img.to_rgba8();
+    let ci = egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw());
+    Ok(ctx.load_texture("app_bg", ci, egui::TextureOptions::LINEAR))
+}
+
+/// Скопировать выбранную картинку к программе; старые копии удаляются
+fn set_bg_image(ctx: &egui::Context, src: &std::path::Path) -> Result<String, String> {
+    let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("png").to_lowercase();
+    let dest = base_dir().join(format!("app_bg_{}.{ext}", now() as u64));
+    std::fs::copy(src, &dest).map_err(|e| format!("Не удалось скопировать картинку: {e}"))?;
+    let path = dest.to_string_lossy().to_string();
+    if let Err(e) = load_bg(ctx, &path) {
+        let _ = std::fs::remove_file(&dest);
+        return Err(format!("Это не картинка или формат не поддерживается (нужен png, jpg, webp, gif, bmp): {e}"));
+    }
+    if let Ok(rd) = std::fs::read_dir(base_dir()) {
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().to_string();
+            if n.starts_with("app_bg_") && e.path() != dest {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    Ok(path)
+}
+
+/// Картинка на весь фон окна (обрезается по краям, как «заполнить») + затемнение цветом фона
+fn paint_bg(ctx: &egui::Context, tex: &egui::TextureHandle, dim: f64) {
+    let screen = ctx.screen_rect();
+    let p = ctx.layer_painter(egui::LayerId::background());
+    let ts = tex.size_vec2();
+    let (sa, ia) = (screen.width() / screen.height().max(1.0), ts.x / ts.y.max(1.0));
+    let uv = if ia > sa {
+        let w = sa / ia;
+        egui::Rect::from_min_max(egui::pos2((1.0 - w) / 2.0, 0.0), egui::pos2((1.0 + w) / 2.0, 1.0))
+    } else {
+        let h = ia / sa;
+        egui::Rect::from_min_max(egui::pos2(0.0, (1.0 - h) / 2.0), egui::pos2(1.0, (1.0 + h) / 2.0))
+    };
+    p.image(tex.id(), screen, uv, Color32::WHITE);
+    let bg = theme::bg();
+    let a = (dim.clamp(0.0, 100.0) / 100.0 * 255.0) as u8;
+    p.rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), a));
 }
 
 fn preview(ui: &mut egui::Ui, ov: &Overlay, text: &str) {
