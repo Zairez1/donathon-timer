@@ -1,6 +1,6 @@
 [package]
 name = "donathon-timer"
-version = "2.9.0"
+version = "2.9.1"
 edition = "2021"
 description = "РўР°Р№РјРµСЂ РґРѕРЅР°С‚РѕРЅР° РґР»СЏ OBS: DonatePay + Donatello"
 

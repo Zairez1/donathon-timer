@@ -305,8 +305,44 @@ fn make_tray(ctx: egui::Context, core: Shared, port: u16) -> Option<TrayIcon> {
         .ok()
 }
 
-/// Значок сервиса: цветная плашка с буквами
+/// Официальный значок сервиса (текстура грузится один раз)
+fn service_icon(ctx: &egui::Context, info: &services::SvcInfo) -> Option<egui::TextureHandle> {
+    let id = egui::Id::new(("svc_icon", info.key));
+    if let Some(t) = ctx.data(|d| d.get_temp::<Option<egui::TextureHandle>>(id)) {
+        return t;
+    }
+    let tex = image::load_from_memory(info.icon).ok().map(|img| {
+        // обрезать прозрачные поля, чтобы все значки были одного размера
+        let rgba = img.to_rgba8();
+        let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0, 0);
+        for (x, y, p) in rgba.enumerate_pixels() {
+            if p[3] > 16 {
+                (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+            }
+        }
+        let img = if x1 > x0 && y1 > y0 {
+            let side = (x1 - x0 + 1).max(y1 - y0 + 1);
+            let (cx, cy) = ((x0 + x1) / 2, (y0 + y1) / 2);
+            let (sx, sy) = (cx.saturating_sub(side / 2).min(img.width() - side.min(img.width())), cy.saturating_sub(side / 2).min(img.height() - side.min(img.height())));
+            img.crop_imm(sx, sy, side.min(img.width()), side.min(img.height()))
+        } else {
+            img
+        };
+        let img = img.resize(96, 96, image::imageops::FilterType::Lanczos3).to_rgba8();
+        let ci = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
+        ctx.load_texture(format!("svc_{}", info.key), ci, egui::TextureOptions::LINEAR)
+    });
+    ctx.data_mut(|d| d.insert_temp(id, tex.clone()));
+    tex
+}
+
+/// Значок сервиса: его настоящая иконка, а если не прочиталась — цветная плашка с буквами
 fn badge(ui: &mut egui::Ui, info: &services::SvcInfo, size: f32) {
+    if let Some(tex) = service_icon(ui.ctx(), info) {
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
+        egui::Image::new(&tex).rounding(size * 0.24).paint_at(ui, rect);
+        return;
+    }
     let w = if info.badge.len() > 2 { size * 1.35 } else { size };
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, size), egui::Sense::hover());
     let [r, g, b] = info.color;

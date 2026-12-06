@@ -13,6 +13,8 @@ pub struct SvcInfo {
     pub interval: f64,
     pub token_label: &'static str,
     pub help: &'static str,
+    /// официальный значок сервиса (png с его сайта)
+    pub icon: &'static [u8],
 }
 
 pub const DONATEPAY: usize = 0;
@@ -33,6 +35,7 @@ pub const SERVICES: [SvcInfo; COUNT] = [
         interval: 20.0,
         token_label: "API-ключ DonatePay",
         help: "Ключ: donatepay.ru → Настройки → API. Валюта — ₽. Проверка раз в 20 сек (лимит DonatePay).",
+        icon: include_bytes!("../assets/icons/donatepay.png"),
     },
     SvcInfo {
         key: "donatello",
@@ -44,6 +47,7 @@ pub const SERVICES: [SvcInfo; COUNT] = [
         interval: 10.0,
         token_label: "API-токен Donatello",
         help: "Токен: donatello.to → Панель → Інтеграції / API. Обычно ₴. Проверка раз в 10 сек.",
+        icon: include_bytes!("../assets/icons/donatello.png"),
     },
     SvcInfo {
         key: "donationalerts",
@@ -55,6 +59,7 @@ pub const SERVICES: [SvcInfo; COUNT] = [
         interval: 10.0,
         token_label: "",
         help: "Подключение через вход в аккаунт DonationAlerts (один раз). Проверка раз в 10 сек.",
+        icon: include_bytes!("../assets/icons/donationalerts.png"),
     },
     SvcInfo {
         key: "streamelements",
@@ -66,6 +71,7 @@ pub const SERVICES: [SvcInfo; COUNT] = [
         interval: 10.0,
         token_label: "JWT-токен StreamElements",
         help: "Токен: streamelements.com → значок профиля → Account → Channels → Show secrets → JWT Token. Обычно $ или €. Проверка раз в 10 сек.",
+        icon: include_bytes!("../assets/icons/streamelements.png"),
     },
     SvcInfo {
         key: "monobank",
@@ -77,6 +83,7 @@ pub const SERVICES: [SvcInfo; COUNT] = [
         interval: 61.0,
         token_label: "Токен Monobank API",
         help: "Токен: api.monobank.ua → войти через приложение → «Активувати». Засчитываются пополнения банки, ₴. Monobank разрешает проверку раз в минуту — донат появится с задержкой до 1 минуты.",
+        icon: include_bytes!("../assets/icons/monobank.png"),
     },
 ];
 
@@ -90,6 +97,7 @@ pub const TWITCH: SvcInfo = SvcInfo {
     interval: 0.0,
     token_label: "",
     help: "",
+    icon: include_bytes!("../assets/icons/twitch.png"),
 };
 
 /// Найти сервис по названию из списка донатов (для значка)
@@ -98,4 +106,17 @@ pub fn by_name(name: &str) -> Option<&'static SvcInfo> {
         return Some(&TWITCH);
     }
     SERVICES.iter().find(|s| s.name == name || s.key == name.to_lowercase())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn icons_are_valid_png() {
+        for s in SERVICES.iter().chain(std::iter::once(&TWITCH)) {
+            let img = image::load_from_memory(s.icon).unwrap_or_else(|e| panic!("значок {}: {e}", s.key));
+            assert!(img.width() >= 64, "значок {} слишком маленький", s.key);
+        }
+    }
 }
