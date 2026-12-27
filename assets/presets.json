@@ -1,0 +1,83 @@
+{
+  "version": 1,
+  "presets": [
+    {
+      "name": "Классика",
+      "style": {
+        "font_family": "Rubik", "font_weight": 800, "italic": false, "letter_spacing": 2,
+        "color": "#ffffff", "gradient": false, "accent": "#ff4d6d",
+        "outline_width": 3, "outline_color": "#000000",
+        "shadow": true, "shadow_color": "#000000", "shadow_blur": 10, "shadow_y": 4,
+        "glow": false, "bg": false
+      }
+    },
+    {
+      "name": "Неон",
+      "style": {
+        "font_family": "Tektur", "font_weight": 700, "italic": false, "letter_spacing": 3,
+        "color": "#ffffff", "gradient": false, "accent": "#00e5ff",
+        "outline_width": 0, "shadow": false,
+        "glow": true, "glow_color": "#00e5ff", "glow_size": 24, "bg": false
+      }
+    },
+    {
+      "name": "Розовый градиент",
+      "style": {
+        "font_family": "Unbounded", "font_weight": 900, "italic": false, "letter_spacing": 0,
+        "color": "#ffffff", "gradient": true, "color2": "#ff7aa2", "accent": "#ff4d6d",
+        "outline_width": 4, "outline_color": "#2a0012",
+        "shadow": true, "shadow_color": "#2a0012", "shadow_blur": 0, "shadow_y": 6,
+        "glow": false, "bg": false
+      }
+    },
+    {
+      "name": "Ретро",
+      "style": {
+        "font_family": "Press Start 2P", "font_weight": 400, "italic": false, "letter_spacing": 0,
+        "color": "#ffe066", "gradient": false, "accent": "#ff5e5e",
+        "outline_width": 4, "outline_color": "#000000",
+        "shadow": true, "shadow_color": "#000000", "shadow_blur": 0, "shadow_y": 7,
+        "glow": false, "bg": false
+      }
+    },
+    {
+      "name": "Киберпанк",
+      "style": {
+        "font_family": "Orbitron", "font_weight": 900, "italic": true, "letter_spacing": 4,
+        "color": "#fcee0a", "gradient": false, "accent": "#ff003c",
+        "outline_width": 2, "outline_color": "#000000", "shadow": false,
+        "glow": true, "glow_color": "#ff003c", "glow_size": 14, "bg": false
+      }
+    },
+    {
+      "name": "Минимал",
+      "style": {
+        "font_family": "Montserrat", "font_weight": 700, "italic": false, "letter_spacing": 1,
+        "color": "#ffffff", "gradient": false, "accent": "#7cc4ff",
+        "outline_width": 0,
+        "shadow": true, "shadow_color": "#000000", "shadow_blur": 16, "shadow_y": 2,
+        "glow": false, "bg": true, "bg_color": "#000000", "bg_opacity": 45, "bg_radius": 20
+      }
+    },
+    {
+      "name": "Золото",
+      "style": {
+        "font_family": "Russo One", "font_weight": 400, "italic": false, "letter_spacing": 2,
+        "color": "#fff3b0", "gradient": true, "color2": "#e0a100", "accent": "#ffd23f",
+        "outline_width": 3, "outline_color": "#3a2600",
+        "shadow": true, "shadow_color": "#000000", "shadow_blur": 8, "shadow_y": 5,
+        "glow": true, "glow_color": "#ffb300", "glow_size": 10, "bg": false
+      }
+    },
+    {
+      "name": "Лёд",
+      "style": {
+        "font_family": "Exo 2", "font_weight": 800, "italic": false, "letter_spacing": 3,
+        "color": "#ffffff", "gradient": true, "color2": "#8fd8ff", "accent": "#5ec8ff",
+        "outline_width": 2, "outline_color": "#06304a",
+        "shadow": false,
+        "glow": true, "glow_color": "#7fd4ff", "glow_size": 18, "bg": false
+      }
+    }
+  ]
+}
